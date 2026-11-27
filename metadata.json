@@ -1,0 +1,6 @@
+{
+  "name": "LIQUIDITY RADAR",
+  "description": "High-craft dark-mode global capital rotation dashboard visualizing real-time liquidity flow, clock-matched cross-asset ratios, and macro regime telemetry.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
