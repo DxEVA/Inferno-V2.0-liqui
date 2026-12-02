@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ArrowUp, RotateCcw, X } from 'lucide-react';
+import { ArrowRight, ArrowUp, Check, Copy, RotateCcw, X } from 'lucide-react';
 import { parseOfflineChartCommands } from '../quant/chartAnnotations';
 import {
   generateOfflineCraneSocraticReply,
@@ -10,22 +10,42 @@ import {
 import type { GateStatus, InfernoInterval } from '../quant/types';
 import { formatCryptoPrice } from '../services/cryptoUniverse';
 import {
+  buildMemoryTraceEntry,
+  buildTelemetryTraceEntry,
+  generateOfflineLedgerReportSocraticReply,
   generateOfflineSocraticReply,
   generateOfflineToolSocraticReply,
   isTutorTelemetrySynced,
+  parseOfflineLedgerReportCommand,
   requestGeminiTutorReply,
+  verifyMentorClaims,
+  type MentorClaimAudit,
   type TutorChatMessage,
   type TutorRichAttachment,
   type TutorTelemetryContext,
   type TutorToolCallItem,
   type TutorToolExecutionBundle,
+  type TutorTraceEntry,
+  type TutorUsageSummary,
 } from '../services/socraticTutorService';
+import type { LedgerReportData } from '../services/paperJournal';
+import type {
+  TradeMemoryContext,
+  TradeMemoryQueryFilter,
+} from '../services/tradeMemory';
 
 interface SocraticTutorDrawerProps {
   open: boolean;
   docked?: boolean;
   onClose: () => void;
   telemetry: TutorTelemetryContext;
+  tradeMemory?: TradeMemoryContext | null;
+  onQueryTradeMemory?: (filter?: TradeMemoryQueryFilter) => TradeMemoryContext;
+  onSaveDeskLesson?: (args: {
+    rule?: string;
+    tradeId?: string;
+    postMortem?: string;
+  }) => Record<string, unknown>;
   tutorModel: string;
   messages: TutorChatMessage[];
   onMessagesChange: React.Dispatch<React.SetStateAction<TutorChatMessage[]>>;
@@ -41,6 +61,8 @@ interface SocraticTutorDrawerProps {
 const STARTER_CHIPS = [
   'Run Crane Audit',
   'Scan Crypto Radar',
+  'Chart Ledger Edge',
+  'Reflect & Update Rules',
   'Audit Current Setup',
   'Mark Trendline & S/R',
   'Pin POC / VAH / VAL',
@@ -56,6 +78,9 @@ const TOOL_DISPLAY_LABELS: Record<string, string> = {
   clear_annotations: 'Clear',
   run_crane_strike_audit: 'Crane Audit',
   scan_crane_radar: 'Crypto Radar',
+  render_ledger_report: 'Ledger Report',
+  query_trade_memory: 'Trade Memory',
+  save_desk_lesson: 'Desk Lesson',
 };
 
 function craneStateBadgeClass(state: string): string {
@@ -225,7 +250,7 @@ const CraneRadarInlineTable: React.FC<{
                 key={`${row.symbol}-${row.interval}`}
                 data-testid={`radar-row-${row.symbol}`}
                 onClick={() => onLoadOnDesk?.(row.symbol, row.interval)}
-                title={`Click to load ${row.symbol} ${row.interval} on Inferno Desk`}
+                title={`Click to load ${row.symbol} ${row.interval} on Inferno Desk — ${row.vetoOrTriggerNote}`}
                 className="cursor-pointer transition-colors hover:bg-[var(--bg-elevated)]"
               >
                 <td className="py-1.5 pr-1.5 text-[var(--text-muted)]">{row.rank}</td>
@@ -241,8 +266,12 @@ const CraneRadarInlineTable: React.FC<{
                 </td>
                 <td className="py-1.5 pr-2 text-right text-[var(--accent-macro)]">{row.craneScore}</td>
                 <td className="py-1.5 pr-2 text-right text-[var(--text-secondary)]">{row.hurst.toFixed(2)}</td>
-                <td className="max-w-[118px] truncate py-1.5 text-[9px] text-[var(--text-muted)]">
-                  {row.vetoOrTriggerNote}
+                <td
+                  title={row.vetoOrTriggerNote}
+                  data-testid={`radar-veto-${row.symbol}`}
+                  className="whitespace-nowrap py-1.5 text-[9px] text-[var(--text-secondary)]"
+                >
+                  {row.vetoCode || row.vetoOrTriggerNote}
                 </td>
               </tr>
             ))}
@@ -257,11 +286,363 @@ const CraneRadarInlineTable: React.FC<{
   );
 };
 
+const LedgerAttributionInlineCard: React.FC<{
+  report: LedgerReportData;
+}> = ({ report }) => {
+  const metricVal = (b: LedgerReportData['buckets'][number]): number => {
+    if (report.metric === 'WIN_RATE') return b.winRatePct - 50;
+    if (report.metric === 'NET_PNL_USD') return b.netPnlUsd;
+    return b.netR;
+  };
+
+  const maxAbs = Math.max(...report.buckets.map((b) => Math.abs(metricVal(b))), 0.25);
+
+  const fmtPrimary = (b: LedgerReportData['buckets'][number]): string => {
+    if (report.metric === 'WIN_RATE') return `${b.winRatePct.toFixed(0)}% WR`;
+    if (report.metric === 'NET_PNL_USD') {
+      const sign = b.netPnlUsd >= 0 ? '+' : '-';
+      return `${sign}$${Math.abs(b.netPnlUsd).toFixed(0)}`;
+    }
+    return `${b.netR >= 0 ? '+' : ''}${b.netR.toFixed(2)}R`;
+  };
+
+  return (
+    <div
+      data-testid="tutor-ledger-report-card"
+      className="my-2 border border-[var(--border-hairline)] bg-[var(--bg-app)] p-2.5 font-mono text-[10px] tabular-nums"
+    >
+      <div className="mb-2 flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-1.5 text-[9.5px]">
+        <span className="font-semibold tracking-[0.06em] text-[var(--accent-macro)]">
+          LEDGER ATTRIBUTION · {report.groupBy.replace('_', ' ')}
+        </span>
+        <span className="text-[var(--text-muted)]">
+          {report.totalTrades} {report.totalTrades === 1 ? 'TRADE' : 'TRADES'} ·{' '}
+          <span
+            className={
+              report.totalNetR >= 0
+                ? 'text-[var(--accent-inflow)]'
+                : 'text-[var(--accent-outflow)]'
+            }
+          >
+            {report.totalNetR >= 0 ? '+' : ''}
+            {report.totalNetR.toFixed(2)}R
+          </span>
+        </span>
+      </div>
+
+      {report.buckets.length === 0 ? (
+        <div className="py-2 text-[9.5px] text-[var(--text-muted)]">
+          No closed FIFO trades yet. Execute and close a trade to plot attribution bars.
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {report.buckets.map((b) => {
+            const v = metricVal(b);
+            const isPos = v >= 0;
+            const halfWidthPct = Math.min(48, Math.max(4, (Math.abs(v) / maxAbs) * 48));
+            return (
+              <div key={b.key} data-testid={`ledger-chart-bucket-${b.key}`} className="space-y-1">
+                <div className="flex items-center justify-between gap-2 text-[9.5px]">
+                  <span className="min-w-0 truncate text-[var(--text-primary)]">{b.label}</span>
+                  <span className="shrink-0 space-x-1.5 text-[9px]">
+                    <span
+                      className={
+                        isPos
+                          ? 'font-semibold text-[var(--accent-inflow)]'
+                          : 'font-semibold text-[var(--accent-outflow)]'
+                      }
+                    >
+                      {fmtPrimary(b)}
+                    </span>
+                    <span className="text-[var(--text-secondary)]">
+                      {b.winRatePct.toFixed(0)}% WR
+                    </span>
+                    <span className="text-[var(--text-muted)]">n={b.trades}</span>
+                  </span>
+                </div>
+
+                {/* Diverging horizontal SVG bar centered on 0 (emerald right / coral left) */}
+                <svg
+                  viewBox="0 0 100 6"
+                  preserveAspectRatio="none"
+                  className="block h-[6px] w-full bg-[var(--bg-surface)]"
+                  aria-hidden="true"
+                >
+                  <line
+                    x1="50"
+                    y1="0"
+                    x2="50"
+                    y2="6"
+                    stroke="var(--border-strong)"
+                    strokeWidth="0.8"
+                  />
+                  {isPos ? (
+                    <rect
+                      x="50"
+                      y="1"
+                      width={halfWidthPct.toFixed(1)}
+                      height="4"
+                      fill="var(--accent-inflow)"
+                    />
+                  ) : (
+                    <rect
+                      x={(50 - halfWidthPct).toFixed(1)}
+                      y="1"
+                      width={halfWidthPct.toFixed(1)}
+                      height="4"
+                      fill="var(--accent-outflow)"
+                    />
+                  )}
+                </svg>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {report.topEdge && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)]/70 pt-1.5 text-[9px]">
+          <span className="text-[var(--text-muted)]">
+            TOP EDGE:{' '}
+            <span className="font-semibold text-[var(--accent-inflow)]">
+              {report.topEdge.label} ({report.topEdge.netR >= 0 ? '+' : ''}
+              {report.topEdge.netR.toFixed(2)}R)
+            </span>
+          </span>
+          {report.biggestLeak && (
+            <span className="text-[var(--text-muted)]">
+              BIGGEST LEAK:{' '}
+              <span className="font-semibold text-[var(--accent-outflow)]">
+                {report.biggestLeak.label} ({report.biggestLeak.netR >= 0 ? '+' : ''}
+                {report.biggestLeak.netR.toFixed(2)}R)
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const TutorTraceBlock: React.FC<{
+  trace: TutorTraceEntry[];
+  stepCount?: number;
+  toolCount: number;
+  memoryHits: number;
+  totalDurationMs?: number;
+  claimAudit?: MentorClaimAudit;
+  usage?: TutorUsageSummary;
+  forceExpanded?: boolean;
+  forceToggleVersion?: number;
+}> = ({
+  trace,
+  stepCount,
+  toolCount,
+  memoryHits,
+  totalDurationMs,
+  claimAudit,
+  usage,
+  forceExpanded = false,
+  forceToggleVersion = 0,
+}) => {
+  const [expanded, setExpanded] = useState<boolean>(forceExpanded);
+  const [copied, setCopied] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (forceToggleVersion > 0) {
+      setExpanded(forceExpanded);
+    }
+  }, [forceExpanded, forceToggleVersion]);
+
+  const steps = Math.max(1, stepCount ?? 1);
+  const totalMs = typeof totalDurationMs === 'number' && Number.isFinite(totalDurationMs) ? totalDurationMs : 0;
+  const totalTokens =
+    usage && Number.isFinite(usage.totalTokenCount) && usage.totalTokenCount > 0
+      ? usage.totalTokenCount
+      : usage
+        ? usage.promptTokens + usage.outputTokens
+        : null;
+  const verified = claimAudit ? claimAudit.verified : true;
+
+  const handleCopyTrace = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const payload = JSON.stringify(
+      {
+        steps,
+        toolCount,
+        memoryHits,
+        totalDurationMs: totalMs,
+        usage: usage ?? null,
+        claimAudit: claimAudit ?? null,
+        trace,
+      },
+      null,
+      2
+    );
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(payload);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = payload;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Ignore clipboard failures cleanly
+    }
+  };
+
+  return (
+    <div className="mb-2" data-testid="tutor-trace-block">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        data-testid="tutor-trace-toggle"
+        className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-left font-mono text-[11px] leading-tight tabular-nums text-[var(--text-primary)] transition-colors hover:border-[var(--accent-macro)]"
+      >
+        <span className="min-w-0 break-words">
+          <span className="text-[var(--accent-macro)]">{expanded ? '▾' : '▸'}</span>{' '}
+          <span className="font-semibold">TRACE</span> · {steps} {steps === 1 ? 'step' : 'steps'} ·{' '}
+          {toolCount} {toolCount === 1 ? 'tool' : 'tools'} · {totalMs}ms ·{' '}
+          <span
+            className={
+              verified
+                ? 'font-semibold text-[var(--accent-inflow)]'
+                : 'font-semibold text-[var(--accent-macro)]'
+            }
+          >
+            {verified ? '✓ VERIFIED' : '⚠ CHECK'}
+          </span>
+        </span>
+        {totalTokens !== null && totalTokens > 0 && (
+          <span
+            data-testid="tutor-trace-tokens"
+            className="shrink-0 text-[10px] text-[var(--text-muted)]"
+            title={
+              usage
+                ? `Prompt: ${usage.promptTokenCount}, Output: ${usage.candidatesTokenCount}, Thoughts: ${usage.thoughtsTokenCount}, Total: ${usage.totalTokenCount}`
+                : undefined
+            }
+          >
+            {totalTokens.toLocaleString()} tok
+          </span>
+        )}
+      </button>
+
+      {expanded && (
+        <div
+          data-testid="tutor-trace-panel"
+          className="mt-1.5 max-h-[240px] overflow-y-auto rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2 font-mono text-[11px] leading-snug tabular-nums text-[var(--text-secondary)]"
+        >
+          <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--border-hairline)]/70 pb-1 text-[9.5px] text-[var(--text-muted)]">
+            <span>
+              REASONING SCRATCHPAD
+              {usage && usage.totalTokenCount > 0
+                ? ` · ${usage.promptTokenCount}in/${usage.candidatesTokenCount}out${usage.thoughtsTokenCount > 0 ? `/${usage.thoughtsTokenCount}thk` : ''}`
+                : ''}
+            </span>
+            <button
+              type="button"
+              onClick={(e) => void handleCopyTrace(e)}
+              data-testid="tutor-copy-trace"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-primary)] transition-colors hover:border-[var(--accent-macro)]"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-2.5 w-2.5 text-[var(--accent-inflow)]" />
+                  <span className="text-[var(--accent-inflow)]">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-2.5 w-2.5" />
+                  <span>Copy Trace</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            {trace.map((row, idx) => {
+              const prefix =
+                row.kind === 'telemetry'
+                  ? '[TELEMETRY]'
+                  : row.kind === 'memory'
+                    ? '[MEMORY]'
+                    : row.kind === 'llm'
+                      ? `[LLM${typeof row.durationMs === 'number' ? ` · ${row.durationMs}ms` : ''}]`
+                      : row.kind === 'offline'
+                        ? `[OFFLINE${typeof row.durationMs === 'number' ? ` · ${row.durationMs}ms` : ''}]`
+                        : row.kind === 'loop_guard'
+                          ? `[LOOP GUARD · ${row.toolName ?? 'tool'}]`
+                          : row.kind === 'claim_check'
+                            ? `[CLAIM CHECK · ${row.status ?? 'VERIFIED'}]`
+                            : `[STEP ${row.step ?? 1} · ${row.toolName ?? 'tool'}${row.symbol ? ` · ${row.symbol}` : ''}${typeof row.durationMs === 'number' ? ` · ${row.durationMs}ms` : ''}]`;
+
+              const prefixColor =
+                row.kind === 'claim_check'
+                  ? row.status === 'CHECK'
+                    ? 'text-[var(--accent-macro)]'
+                    : 'text-[var(--accent-inflow)]'
+                  : row.kind === 'telemetry'
+                    ? 'text-[var(--accent-inflow)]'
+                    : row.kind === 'loop_guard' || row.kind === 'memory'
+                      ? 'text-[var(--accent-macro)]'
+                      : row.status === 'ERROR'
+                        ? 'text-[var(--accent-outflow)]'
+                        : 'text-[var(--text-primary)]';
+
+              return (
+                <div
+                  key={`${row.kind}-${idx}`}
+                  className="border-b border-[var(--border-hairline)]/40 pb-1 last:border-b-0 last:pb-0"
+                >
+                  <div className="break-words">
+                    <span className={`font-semibold ${prefixColor}`}>{prefix}</span>{' '}
+                    <span className="text-[var(--text-secondary)]">{row.label}</span>
+                  </div>
+                  {(row.args && Object.keys(row.args).length > 0) || row.output ? (
+                    <details className="mt-0.5 text-[9.5px] text-[var(--text-muted)]">
+                      <summary className="cursor-pointer select-none hover:text-[var(--text-primary)]">
+                        JSON payload
+                      </summary>
+                      <pre className="mt-1 max-h-[120px] overflow-auto border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[9.5px] text-[var(--text-secondary)]">
+                        {JSON.stringify(
+                          {
+                            ...(row.args && Object.keys(row.args).length > 0 ? { args: row.args } : {}),
+                            ...(row.output ? { output: row.output } : {}),
+                          },
+                          null,
+                          2
+                        )}
+                      </pre>
+                    </details>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
   open,
   docked = false,
   onClose,
   telemetry,
+  tradeMemory,
+  onQueryTradeMemory,
+  onSaveDeskLesson,
   tutorModel,
   messages,
   onMessagesChange,
@@ -276,12 +657,29 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
   const [loadingLabel, setLoadingLabel] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
+  const [showAllTraces, setShowAllTraces] = useState<boolean>(false);
+  const [traceToggleVersion, setTraceToggleVersion] = useState<number>(0);
+  const [lastFallbackModel, setLastFallbackModel] = useState<string | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Mirror incoming canonical live telemetry snapshot, settings, and tool executor into refs on EVERY render
+  // Reset fallback indicator immediately whenever user switches model or engine
+  useEffect(() => {
+    setLastFallbackModel(null);
+  }, [tutorModel, engineMode]);
+
+  // Mirror incoming canonical live telemetry snapshot, trade memory, settings, and tool executor into refs on EVERY render
   // so async sends and quick-action chips never capture a stale initial closure.
   const telemetryRef = useRef<TutorTelemetryContext>(telemetry);
   telemetryRef.current = telemetry;
+
+  const tradeMemoryRef = useRef<TradeMemoryContext | null | undefined>(tradeMemory);
+  tradeMemoryRef.current = tradeMemory;
+
+  const onQueryTradeMemoryRef = useRef(onQueryTradeMemory);
+  onQueryTradeMemoryRef.current = onQueryTradeMemory;
+
+  const onSaveDeskLessonRef = useRef(onSaveDeskLesson);
+  onSaveDeskLessonRef.current = onSaveDeskLesson;
 
   const tutorModelRef = useRef<string>(tutorModel);
   tutorModelRef.current = tutorModel;
@@ -313,6 +711,7 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
   }, [open, onClose]);
 
   const runOfflinePrompt = async (promptText: string, appendUser: boolean) => {
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const now = Date.now();
     const liveSnapshot = telemetryRef.current;
 
@@ -331,15 +730,111 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
     setErrorBanner(null);
     setLastFailedPrompt(null);
 
-    const craneCommands = parseOfflineCraneCommands(promptText);
-    const chartCommands = craneCommands.length === 0 ? parseOfflineChartCommands(promptText) : [];
-    const localCommands = craneCommands.length > 0 ? craneCommands : chartCommands;
+    const liveMemory = onQueryTradeMemoryRef.current
+      ? onQueryTradeMemoryRef.current()
+      : (tradeMemoryRef.current ?? null);
+    const trace: TutorTraceEntry[] = [
+      buildTelemetryTraceEntry(liveSnapshot),
+      buildMemoryTraceEntry(liveMemory, liveSnapshot.openLotsCount ?? 0),
+    ];
+    const memoryHits = liveMemory?.nearest3.length ?? 0;
+
+    const lower = promptText.toLowerCase();
+    const isReflectCommand =
+      lower.includes('reflect') ||
+      lower.includes('update rules') ||
+      lower.includes('desk rule') ||
+      lower.includes('post-mortem') ||
+      lower.includes('post mortem');
+
+    const ledgerCommand = isReflectCommand ? null : parseOfflineLedgerReportCommand(promptText);
+    const craneCommands =
+      isReflectCommand || ledgerCommand ? [] : parseOfflineCraneCommands(promptText);
+    const chartCommands =
+      !isReflectCommand && !ledgerCommand && craneCommands.length === 0
+        ? parseOfflineChartCommands(promptText)
+        : [];
+    const localCommands = ledgerCommand
+      ? [ledgerCommand]
+      : craneCommands.length > 0
+        ? craneCommands
+        : chartCommands;
 
     let reply: string;
     let executedTools: string[] | undefined;
     let richAttachments: TutorRichAttachment[] | undefined;
+    let stepCount = 1;
 
-    if (localCommands.length > 0 && onExecuteChartToolsRef.current) {
+    if (isReflectCommand) {
+      const q0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const queried = onQueryTradeMemoryRef.current
+        ? onQueryTradeMemoryRef.current()
+        : (liveMemory ?? null);
+      const q1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+      trace.push({
+        kind: 'tool',
+        step: 1,
+        toolName: 'query_trade_memory',
+        label: queried
+          ? `Queried ${queried.totalClosedTrades} closed trades (${queried.nearest20Stats.sampleSize} matched, ${queried.nearest20Stats.winRatePct.toFixed(0)}% WR)`
+          : 'Trade memory unavailable',
+        args: {},
+        output: queried
+          ? {
+              totalClosedTrades: queried.totalClosedTrades,
+              nearest20Stats: queried.nearest20Stats,
+              activeRulesCount: queried.activeRules.length,
+            }
+          : { ok: false },
+        durationMs: Math.max(0, Math.round(q1 - q0)),
+        status: 'OK',
+      });
+
+      // Synthesize a deterministic Desk Rule from historical trade patterns or live regime telemetry
+      const st = queried?.nearest20Stats;
+      const hurstStr = liveSnapshot.hurstAsset !== null ? liveSnapshot.hurstAsset.toFixed(3) : 'unhydrated';
+      let proposedRule: string;
+      if (queried && st && st.sampleSize > 0 && st.overrideLossRatePct >= 50) {
+        proposedRule = `Do not override Gate vetoes when similar setups show ${st.overrideLossRatePct.toFixed(0)}% override loss rate (${st.winRatePct.toFixed(0)}% WR).`;
+      } else if (
+        queried &&
+        queried.recentPostMortems.some((pm) => pm.lesson.toLowerCase().includes('fee-drag cliff'))
+      ) {
+        proposedRule = `Avoid sub-3R taker scalps on ${liveSnapshot.symbol} where spread and 5bp fees flip positive gross R negative.`;
+      } else if (queried && st && st.sampleSize > 0 && st.avgNetR < 0) {
+        proposedRule = `Cut size or stand down under H=${hurstStr} while matched setups average ${st.avgNetR.toFixed(2)}R across ${st.sampleSize} trades.`;
+      } else {
+        proposedRule = `Respect Gate 1 Hurst filter (${hurstStr}) and require >=3.0R net after fees before opening ${liveSnapshot.symbol}.`;
+      }
+
+      const s0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const saveOutput = onSaveDeskLessonRef.current
+        ? onSaveDeskLessonRef.current({ rule: proposedRule })
+        : { ok: false, error: 'Desk lesson saver unavailable.' };
+      const s1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+      trace.push({
+        kind: 'tool',
+        step: 2,
+        toolName: 'save_desk_lesson',
+        label: `Persisted Desk Rule: "${proposedRule}"`,
+        args: { rule: proposedRule },
+        output: saveOutput,
+        durationMs: Math.max(0, Math.round(s1 - s0)),
+        status: saveOutput.ok === false ? 'ERROR' : 'OK',
+      });
+
+      executedTools = ['query_trade_memory', 'save_desk_lesson'];
+      stepCount = 2;
+
+      if (queried && st && st.sampleSize > 0) {
+        const avgSign = st.avgNetR >= 0 ? '+' : '';
+        reply = `Across ${st.sampleSize} condition-matched trades (${st.winRatePct.toFixed(1)}% win rate, avg ${avgSign}${st.avgNetR.toFixed(2)}R, ${st.overrideLossRatePct.toFixed(0)}% override loss rate), I updated your Desk Rules with: "${proposedRule}" With ${liveSnapshot.symbol} Hurst at ${hurstStr}, which open bias or entry habit still breaks that rule right now?`;
+      } else {
+        reply = `Your closed ledger has 0 matched historical trades yet, so I anchored a baseline Desk Rule for ${liveSnapshot.symbol} at Hurst ${hurstStr}: "${proposedRule}" Before logging your first closed sample, what exact invalidation level guarantees you will not turn a disciplined stop into an override?`;
+      }
+    } else if (localCommands.length > 0 && onExecuteChartToolsRef.current) {
       const isRadar = localCommands.some((c) => c.name === 'scan_crane_radar');
       const isAudit = localCommands.some((c) => c.name === 'run_crane_strike_audit');
       if (isRadar || isAudit) {
@@ -351,13 +846,40 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
         );
       }
       try {
+        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const executed = await onExecuteChartToolsRef.current(localCommands);
+        const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const elapsed = Math.max(0, Math.round(t1 - t0));
+
         executedTools = localCommands.map((c) => c.name);
         richAttachments = executed.richAttachments;
+        localCommands.forEach((cmd, idx) => {
+          const fr = executed.functionResponses[idx];
+          const respSym =
+            typeof fr?.response?.symbol === 'string' && fr.response.symbol.trim().length > 0
+              ? fr.response.symbol.trim()
+              : typeof cmd.args?.symbol === 'string' && cmd.args.symbol.trim().length > 0
+                ? cmd.args.symbol.trim()
+                : undefined;
+          trace.push({
+            kind: 'tool',
+            step: 1,
+            toolName: cmd.name,
+            ...(respSym ? { symbol: respSym } : {}),
+            label: executed.summaries[idx] ?? `${cmd.name} executed`,
+            args: cmd.args ?? {},
+            output: fr?.response,
+            durationMs: idx === 0 ? elapsed : 0,
+            status: fr?.response?.ok === false ? 'ERROR' : 'OK',
+          });
+        });
 
         const auditAtt = richAttachments?.find((a) => a.kind === 'crane_audit');
         const radarAtt = richAttachments?.find((a) => a.kind === 'crane_radar');
-        if (radarAtt && radarAtt.kind === 'crane_radar') {
+        const ledgerAtt = richAttachments?.find((a) => a.kind === 'ledger_report');
+        if (ledgerAtt && ledgerAtt.kind === 'ledger_report') {
+          reply = generateOfflineLedgerReportSocraticReply(ledgerAtt.report, liveSnapshot);
+        } else if (radarAtt && radarAtt.kind === 'crane_radar') {
           reply = generateOfflineCraneSocraticReply({ radar: radarAtt.radar });
         } else if (auditAtt && auditAtt.kind === 'crane_audit') {
           reply = generateOfflineCraneSocraticReply({ audit: auditAtt.audit });
@@ -371,8 +893,26 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
         setLoadingLabel(null);
       }
     } else {
+      const synthT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       reply = generateOfflineSocraticReply(promptText, liveSnapshot);
+      const synthT1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const synthMs = Math.max(0, Math.round(synthT1 - synthT0));
+      trace.push({
+        kind: 'offline',
+        step: 1,
+        label: `Deterministic Socratic quant synthesis (${liveSnapshot.symbol} ${liveSnapshot.interval})`,
+        durationMs: synthMs,
+        status: 'OK',
+      });
     }
+
+    const claimAudit = verifyMentorClaims(reply, liveSnapshot, richAttachments);
+    trace.push({
+      kind: 'claim_check',
+      label: claimAudit.verified ? `VERIFIED — ${claimAudit.note}` : claimAudit.note,
+      status: claimAudit.verified ? 'VERIFIED' : 'CHECK',
+    });
+    const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     onMessagesChange((prev) => [
       ...prev,
@@ -383,6 +923,12 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
         engine: 'OFFLINE',
         executedTools,
         richAttachments,
+        trace,
+        usage: undefined,
+        claimAudit,
+        totalDurationMs: Math.max(0, Math.round(endedAt - startedAt)),
+        memoryHits,
+        stepCount,
         timestamp: Date.now(),
       },
     ]);
@@ -422,9 +968,27 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
         prompt: promptText,
         model: activeModel,
         telemetry: liveSnapshot,
+        tradeMemory: tradeMemoryRef.current ?? null,
         history: priorHistory,
         onExecuteToolCalls: onExecuteChartToolsRef.current,
       });
+      setLastFallbackModel(
+        res.fallbackUsed && res.model && res.model !== res.requestedModel ? res.model : null
+      );
+      const ensuredTrace: TutorTraceEntry[] =
+        Array.isArray(res.trace) && res.trace.length > 0
+          ? res.trace
+          : [
+              buildTelemetryTraceEntry(liveSnapshot),
+              buildMemoryTraceEntry(tradeMemoryRef.current ?? null, liveSnapshot.openLotsCount ?? 0),
+              {
+                kind: 'claim_check',
+                label: res.claimAudit.verified
+                  ? `VERIFIED — ${res.claimAudit.note}`
+                  : res.claimAudit.note,
+                status: res.claimAudit.verified ? 'VERIFIED' : 'CHECK',
+              },
+            ];
       onMessagesChange((prev) => [
         ...prev,
         {
@@ -433,8 +997,16 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
           text: res.reply,
           engine: 'GEMINI',
           model: res.model,
+          requestedModel: res.requestedModel,
+          fallbackUsed: res.fallbackUsed,
           executedTools: res.executedTools.length > 0 ? res.executedTools : undefined,
           richAttachments: res.richAttachments,
+          trace: ensuredTrace,
+          usage: res.usage,
+          claimAudit: res.claimAudit,
+          totalDurationMs: res.totalDurationMs,
+          memoryHits: res.memoryHits,
+          stepCount: res.stepCount,
           timestamp: Date.now(),
         },
       ]);
@@ -489,22 +1061,42 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
       className={containerClassName}
     >
       {/* Drawer Header */}
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h2 className="text-[11px] font-semibold tracking-[0.12em] text-[var(--accent-macro)]">
-              SOCRATIC DESK MENTOR
-            </h2>
-            <span className="truncate font-mono text-[9.5px] text-[var(--text-muted)]">
-              {engineMode === 'GEMINI' ? tutorModel : 'OFFLINE QUANT'}
-            </span>
-          </div>
-          <div className="mt-0.5 font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
-            Crane Strike Audits · Multi-Asset Radar · Chart Tools
+          <h2 className="truncate text-[11px] font-semibold tracking-[0.11em] text-[var(--accent-macro)]">
+            SOCRATIC DESK MENTOR
+          </h2>
+          <div
+            data-testid="tutor-header-model"
+            className="mt-0.5 truncate font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]"
+          >
+            {engineMode === 'GEMINI'
+              ? lastFallbackModel
+                ? `${tutorModel} (fallback: ${lastFallbackModel})`
+                : tutorModel
+              : 'OFFLINE QUANT'}{' '}
+            · Crane Audits · Chart Tools
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setShowAllTraces((prev) => !prev);
+              setTraceToggleVersion((v) => v + 1);
+            }}
+            aria-pressed={showAllTraces}
+            title={showAllTraces ? 'Collapse all reasoning traces' : 'Expand all reasoning traces'}
+            data-testid="tutor-header-trace-toggle"
+            className={`inline-flex h-8 cursor-pointer items-center justify-center rounded border px-2 font-mono text-[10px] font-semibold tracking-[0.06em] transition-colors md:h-7 ${
+              showAllTraces
+                ? 'border-[var(--accent-macro)] bg-[var(--bg-elevated)] text-[var(--accent-macro)]'
+                : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-primary)] hover:border-[var(--accent-macro)]'
+            }`}
+          >
+            TRACE
+          </button>
           {messages.length > 0 && (
             <button
               type="button"
@@ -612,8 +1204,9 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
               F&amp;G <span className="text-[var(--text-primary)]">{telemetry.cryptoFearGreed.value}</span>
             </span>
           )}
-          <span>
-            FILLS <span className="text-[var(--text-primary)]">{telemetry.recentFills.length}</span>
+          <span data-testid="tutor-open-closed-counts">
+            OPEN <span className="text-[var(--text-primary)]">{telemetry.openLotsCount ?? 0}</span> · CLOSED{' '}
+            <span className="text-[var(--text-primary)]">{telemetry.closedTradesCount ?? 0}</span>
           </span>
           {overrideCount > 0 && (
             <span className="text-[var(--accent-outflow)]">OVERRIDES {overrideCount}</span>
@@ -662,7 +1255,9 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
                 <span>
                   {m.role === 'mentor'
                     ? m.engine === 'GEMINI'
-                      ? m.model || tutorModel
+                      ? m.fallbackUsed && m.requestedModel && m.model && m.model !== m.requestedModel
+                        ? `${m.requestedModel} (fallback: ${m.model})`
+                        : m.model || tutorModel
                       : 'OFFLINE QUANT'
                     : new Date(m.timestamp).toLocaleTimeString([], {
                         hour: '2-digit',
@@ -670,6 +1265,37 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
                       })}
                 </span>
               </div>
+              {/* Always-visible Reasoning Trace Pill directly below MENTOR header (for every Mentor reply except static greeting) */}
+              {m.role === 'mentor' && m.id !== 'welcome' && (
+                <TutorTraceBlock
+                  trace={
+                    Array.isArray(m.trace) && m.trace.length > 0
+                      ? m.trace
+                      : [
+                          buildTelemetryTraceEntry(telemetry),
+                          buildMemoryTraceEntry(tradeMemory ?? null, telemetry.openLotsCount ?? 0),
+                          {
+                            kind: 'claim_check',
+                            label: m.claimAudit
+                              ? m.claimAudit.verified
+                                ? `VERIFIED — ${m.claimAudit.note}`
+                                : m.claimAudit.note
+                              : 'VERIFIED — Live telemetry consistent.',
+                            status: m.claimAudit && !m.claimAudit.verified ? 'CHECK' : 'VERIFIED',
+                          },
+                        ]
+                  }
+                  stepCount={m.stepCount}
+                  toolCount={m.executedTools?.length ?? 0}
+                  memoryHits={m.memoryHits ?? 0}
+                  totalDurationMs={m.totalDurationMs}
+                  claimAudit={m.claimAudit}
+                  usage={m.usage}
+                  forceExpanded={showAllTraces}
+                  forceToggleVersion={traceToggleVersion}
+                />
+              )}
+
               {m.executedTools && m.executedTools.length > 0 && (
                 <div
                   data-testid="tutor-tool-badge"
@@ -682,7 +1308,7 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
                 </div>
               )}
 
-              {/* Rich Inline Crane Audit Cards & Multi-Asset Radar Tables */}
+              {/* Rich Inline Crane Audit Cards, Multi-Asset Radar Tables, & Ledger Attribution Charts */}
               {m.richAttachments &&
                 m.richAttachments.map((att, idx) =>
                   att.kind === 'crane_audit' ? (
@@ -691,16 +1317,30 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
                       audit={att.audit}
                       onLoadOnDesk={onLoadSymbolOnDesk}
                     />
-                  ) : (
+                  ) : att.kind === 'crane_radar' ? (
                     <CraneRadarInlineTable
                       key={`radar-${idx}-${att.radar.interval}`}
                       radar={att.radar}
                       onLoadOnDesk={onLoadSymbolOnDesk}
                     />
+                  ) : (
+                    <LedgerAttributionInlineCard
+                      key={`ledger-${idx}-${att.report.groupBy}`}
+                      report={att.report}
+                    />
                   )
                 )}
 
               <div className="whitespace-pre-wrap break-words">{m.text}</div>
+
+              {m.role === 'mentor' && m.claimAudit && !m.claimAudit.verified && (
+                <div
+                  data-testid="tutor-claim-audit-badge"
+                  className="mt-1.5 border border-[var(--accent-macro)]/35 bg-[var(--bg-app)] px-2 py-0.5 font-mono text-[9.5px] text-[var(--accent-macro)]"
+                >
+                  ⚠ {m.claimAudit.note}
+                </div>
+              )}
             </div>
           ))
         )}
@@ -744,7 +1384,11 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
           data-testid="tutor-starter-chips"
         >
           {STARTER_CHIPS.map((chip) => {
-            const isCraneAction = chip === 'Run Crane Audit' || chip === 'Scan Crypto Radar';
+            const isCraneAction =
+              chip === 'Run Crane Audit' ||
+              chip === 'Scan Crypto Radar' ||
+              chip === 'Chart Ledger Edge' ||
+              chip === 'Reflect & Update Rules';
             return (
               <button
                 key={chip}

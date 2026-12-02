@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Braces, X } from 'lucide-react';
 import type { BacktestRunResult } from '../quant/backtestEngine';
 import type { AiChartAnnotation } from '../quant/chartAnnotations';
+import type { ExpectedMoveResult } from '../quant/expectedMove';
 import type {
   Candle,
   CraneStrikeResult,
@@ -25,6 +26,7 @@ import {
   QUICK_PICK_SYMBOLS,
   type CryptoTickerItem,
 } from '../services/cryptoUniverse';
+import type { CryptoCatalystItem } from '../services/newsFeed';
 import { CryptoSymbolPicker } from './CryptoSymbolPicker';
 import { InfernoExecutionSidebar } from './InfernoExecutionSidebar';
 import type { RebalanceCanvasLevels } from './InfernoLabPanel';
@@ -36,11 +38,13 @@ import {
 } from './InfernoQuantCanvas';
 import type {
   ExecutionClass,
+  OpenCampaignSummary,
   PaperJournalState,
   PaperLot,
   PaperOrderType,
   TrailingStopMode,
 } from '../services/paperJournal';
+import type { DeskRuleItem } from '../services/tradeMemory';
 
 interface InfernoDeskWorkspaceProps {
   symbol: InfernoSymbol;
@@ -88,6 +92,12 @@ interface InfernoDeskWorkspaceProps {
   onRemoveAnnotation: (id: string) => void;
   onClearAnnotations: () => void;
   onViewportRangeChange?: (range: { startIdx: number; endIdx: number }) => void;
+  deskRules?: DeskRuleItem[];
+  onDeleteDeskRule?: (ruleId: string) => void;
+  openCampaigns?: OpenCampaignSummary[];
+  expectedMove?: ExpectedMoveResult | null;
+  catalysts?: CryptoCatalystItem[];
+  catalystsLoading?: boolean;
   tutorSlot?: React.ReactNode;
 }
 
@@ -221,12 +231,19 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
   onRemoveAnnotation,
   onClearAnnotations,
   onViewportRangeChange,
+  deskRules,
+  onDeleteDeskRule,
+  openCampaigns = [],
+  expectedMove = null,
+  catalysts = [],
+  catalystsLoading = false,
   tutorSlot,
 }) => {
   const [overlays, setOverlays] = useState<InfernoOverlayVisibility>({
     orderBlocks: true,
     volumeProfile: true,
     gannSq9: true,
+    expectedMove: false,
   });
   const [volumeProfileScope, setVolumeProfileScope] = useState<VolumeProfileScope>('1000B');
   const [selectedGateIndex, setSelectedGateIndex] = useState<number | null>(null);
@@ -572,6 +589,25 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
             >
               GANN SQ9
             </button>
+
+            <button
+              type="button"
+              onClick={() => toggleOverlay('expectedMove')}
+              aria-pressed={overlays.expectedMove}
+              data-testid="toggle-expectedMove"
+              title={
+                expectedMove
+                  ? `1D EM ±${expectedMove.em1dPct.toFixed(1)}% · 1W EM ±${expectedMove.em1wPct.toFixed(1)}% (anchored to UTC daily open)`
+                  : 'Toggle 1D / 1W Crypto Expected Move envelope'
+              }
+              className={`min-h-[32px] cursor-pointer whitespace-nowrap border px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors lg:min-h-0 lg:px-1.5 ${
+                overlays.expectedMove
+                  ? 'border-[var(--accent-macro)]/50 bg-[var(--bg-app)] text-[var(--accent-macro)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              EM 1D/1W
+            </button>
           </div>
         </div>
 
@@ -735,6 +771,14 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
                   )}
                 </React.Fragment>
               ))}
+              {selectedGate.gate === 5 && expectedMove?.tp1Outside1dEm && (
+                <span
+                  data-testid="gate5-em-warning"
+                  className="ml-1 border border-[var(--accent-macro)]/45 bg-[var(--bg-app)] px-1.5 py-px font-mono text-[9.5px] text-[var(--accent-macro)]"
+                >
+                  ⚠ TP1 {expectedMove.tp1EmMultiple ? `${expectedMove.tp1EmMultiple.toFixed(1)}x` : '>1.0x'} outside 1D EM (±{expectedMove.em1dPct.toFixed(1)}%)
+                </span>
+              )}
             </div>
           </div>
 
@@ -798,6 +842,8 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
             onRemoveAnnotation={onRemoveAnnotation}
             onClearAnnotations={onClearAnnotations}
             openLots={symbolOpenLots}
+            openCampaigns={openCampaigns}
+            expectedMove={expectedMove}
             g5Preview={g5Preview}
             g5PreviewHovered={g5PreviewHovered}
             backtestTrades={plottedBacktestTrades}
@@ -841,6 +887,12 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
               onTogglePlotTrades={() => setPlotTradesOnChart((prev) => !prev)}
               pinnedRebalance={pinnedRebalance}
               onTogglePinRebalance={setPinnedRebalance}
+              deskRules={deskRules}
+              onDeleteDeskRule={onDeleteDeskRule}
+              openCampaigns={openCampaigns}
+              expectedMove={expectedMove}
+              catalysts={catalysts}
+              catalystsLoading={catalystsLoading}
             />
           </div>
         )}

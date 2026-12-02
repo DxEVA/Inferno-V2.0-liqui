@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Download, Lock, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, Download, ExternalLink, Lock, X } from 'lucide-react';
 import type { BacktestRunResult } from '../quant/backtestEngine';
+import {
+  computeTargetEmMultiple,
+  type ExpectedMoveResult,
+} from '../quant/expectedMove';
 import type {
   Candle,
   CraneStrikeResult,
@@ -11,21 +15,27 @@ import type {
   TradeDirection,
 } from '../quant/types';
 import { formatSpreadReadout } from '../services/infernoCandleService';
+import type { CryptoCatalystItem } from '../services/newsFeed';
 import {
   computeAccountSummary,
   computeAutoPositionSize,
   computeDisciplineAnalytics,
+  computeLedgerAttribution,
   computeLotUnrealizedPnl,
   estimateOrderFriction,
+  groupClosedTradesByCampaign,
   serializeLedgerCsv,
   serializeLedgerJson,
   type ClosedFifoTrade,
   type ExecutionClass,
+  type LedgerReportGroupBy,
+  type OpenCampaignSummary,
   type PaperJournalState,
   type PaperLot,
   type PaperOrderType,
   type TrailingStopMode,
 } from '../services/paperJournal';
+import { MAX_DESK_RULES, type DeskRuleItem } from '../services/tradeMemory';
 import { InfernoLabPanel, type RebalanceCanvasLevels } from './InfernoLabPanel';
 
 export type ExecutionSidebarTab = 'EXECUTE' | 'BOOK' | 'LEDGER' | 'LAB';
@@ -67,6 +77,12 @@ interface InfernoExecutionSidebarProps {
   onTogglePlotTrades: () => void;
   pinnedRebalance: RebalanceCanvasLevels | null;
   onTogglePinRebalance: (levels: RebalanceCanvasLevels | null) => void;
+  deskRules?: DeskRuleItem[];
+  onDeleteDeskRule?: (ruleId: string) => void;
+  openCampaigns?: OpenCampaignSummary[];
+  expectedMove?: ExpectedMoveResult | null;
+  catalysts?: CryptoCatalystItem[];
+  catalystsLoading?: boolean;
 }
 
 function fmtPrice(v: number | null | undefined): string {
@@ -134,6 +150,12 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
   onTogglePlotTrades,
   pinnedRebalance,
   onTogglePinRebalance,
+  deskRules = [],
+  onDeleteDeskRule,
+  openCampaigns = [],
+  expectedMove = null,
+  catalysts = [],
+  catalystsLoading = false,
 }) => {
   const [activeTab, setActiveTab] = useState<ExecutionSidebarTab>('EXECUTE');
   const [orderType, setOrderType] = useState<PaperOrderType>('LIMIT_MAKER');
@@ -144,6 +166,12 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
   const [stopTriggerInput, setStopTriggerInput] = useState<string>('');
   const [limitPriceInput, setLimitPriceInput] = useState<string>('');
   const [expandedTradeId, setExpandedTradeId] = useState<string | null>(null);
+  const [expandedCampaignId, setExpandedCampaignId] = useState<string | null>(null);
+  const [deskRulesOpen, setDeskRulesOpen] = useState<boolean>(false);
+  const [attributionOpen, setAttributionOpen] = useState<boolean>(false);
+  const [attributionView, setAttributionView] = useState<'SECTOR' | 'PLAYBOOK' | 'UTC'>('SECTOR');
+  const [utcGranularity, setUtcGranularity] = useState<'UTC_DAY' | 'UTC_WEEK' | 'UTC_MONTH'>('UTC_DAY');
+  const [catalystsOpen, setCatalystsOpen] = useState<boolean>(false);
   const [ticketNotice, setTicketNotice] = useState<string | null>(null);
 
   const risk = craneStrike?.riskGeometry ?? null;
@@ -159,6 +187,24 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
   const analytics = useMemo(
     () => computeDisciplineAnalytics(journalState.closedTrades),
     [journalState.closedTrades]
+  );
+
+  const attributionGroupBy: LedgerReportGroupBy =
+    attributionView === 'UTC' ? utcGranularity : attributionView;
+
+  const attributionReport = useMemo(
+    () => computeLedgerAttribution(journalState.closedTrades, attributionGroupBy, 'NET_R'),
+    [journalState.closedTrades, attributionGroupBy]
+  );
+
+  const closedCampaignGroups = useMemo(
+    () => groupClosedTradesByCampaign(journalState.closedTrades),
+    [journalState.closedTrades]
+  );
+
+  const symbolMultiCampaigns = useMemo(
+    () => openCampaigns.filter((c) => c.symbol === symbol && c.isMultiLeg),
+    [openCampaigns, symbol]
   );
 
   // Auto-seed Stop Loss, Take Profit, and Auto-Sized Notional from exact g5Geometry (CE50/stopLoss/tp1Poc) when active,
@@ -671,6 +717,32 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
               </div>
             </div>
 
+            {/* Inline 1D Expected Move Target Sanity Warning */}
+            {(() => {
+              if (!expectedMove || expectedMove.symbol !== symbol) return null;
+              const checkTarget =
+                Number.isFinite(parsedTarget) && parsedTarget > 0
+                  ? parsedTarget
+                  : g5Core?.tp1Poc ?? risk?.targetPrice ?? null;
+              const emMult = computeTargetEmMultiple(
+                expectedMove.anchorPrice,
+                checkTarget,
+                expectedMove.sigmaDaily
+              );
+              if (emMult === null || emMult <= 1.0) return null;
+              return (
+                <div
+                  data-testid="execute-em-warning"
+                  className="mt-1.5 flex items-center gap-1.5 border border-[var(--accent-macro)]/35 bg-[var(--bg-surface)] px-2 py-1 font-mono text-[9px] tabular-nums text-[var(--accent-macro)]"
+                >
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span>
+                    Target {emMult.toFixed(1)}x outside 1D EM (±{expectedMove.em1dPct.toFixed(1)}%)
+                  </span>
+                </div>
+              );
+            })()}
+
             {/* Live Microstructure Friction Readout */}
             <div
               className="mt-2 flex items-center justify-between border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[9.5px] tabular-nums"
@@ -805,6 +877,33 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
                 MTM {fmtSignedUsd(accountSummary.unrealizedPnlUsd)}
               </span>
             </div>
+
+            {symbolMultiCampaigns.length > 0 && (
+              <div className="mt-2 space-y-1">
+                {symbolMultiCampaigns.map((camp) => (
+                  <div
+                    key={camp.campaignId}
+                    data-testid="open-campaign-net-be"
+                    className="flex flex-wrap items-center justify-between gap-1.5 border border-[var(--accent-macro)]/40 bg-[var(--bg-surface)] px-2 py-1 font-mono text-[9px] tabular-nums"
+                  >
+                    <span className="text-[var(--accent-macro)]">
+                      {camp.direction} CAMPAIGN ({camp.lotCount}L/{camp.partialCloseCount}T) · AVG {fmtPrice(camp.avgEntry)}
+                    </span>
+                    <span
+                      className={
+                        camp.isHouseMoney
+                          ? 'font-semibold text-[var(--accent-inflow)]'
+                          : 'font-semibold text-[var(--accent-macro)]'
+                      }
+                    >
+                      {camp.isHouseMoney
+                        ? 'HOUSE MONEY'
+                        : `NET BE ${fmtPrice(camp.netBreakEvenPrice)}`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {journalState.openLots.length === 0 ? (
               <div className="mt-3 border border-dashed border-[var(--border-hairline)] px-3 py-4 text-center font-mono text-[10px] text-[var(--text-muted)]">
@@ -1043,6 +1142,85 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
               </div>
             )}
           </div>
+
+          {/* Collapsible Live Crypto RSS Catalysts Strip (top 5 timestamped headlines) */}
+          <div
+            className="mt-3 border border-[var(--border-hairline)] bg-[var(--bg-app)]"
+            data-testid="book-catalysts-section"
+          >
+            <button
+              type="button"
+              onClick={() => setCatalystsOpen((prev) => !prev)}
+              aria-expanded={catalystsOpen}
+              data-testid="book-catalysts-toggle"
+              className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left font-mono text-[9.5px] tracking-[0.05em] transition-colors hover:bg-[var(--bg-surface)]"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[var(--accent-macro)]">
+                {catalystsOpen ? (
+                  <ChevronDown className="h-3 w-3 shrink-0" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0" />
+                )}
+                <span className="shrink-0">CATALYSTS ({catalysts.slice(0, 5).length})</span>
+                {!catalystsOpen && catalysts[0] && (
+                  <span className="truncate font-sans text-[10px] font-normal tracking-normal text-[var(--text-secondary)]">
+                    · {catalysts[0].title}
+                  </span>
+                )}
+              </span>
+              <span className="shrink-0 text-[8.5px] text-[var(--text-muted)]">
+                {catalystsLoading ? 'SYNC' : catalystsOpen ? 'HIDE' : 'RSS'}
+              </span>
+            </button>
+
+            {catalystsOpen && (
+              <div
+                data-testid="book-catalysts-list"
+                className="divide-y divide-[var(--border-hairline)]/60 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]"
+              >
+                {catalysts.length === 0 ? (
+                  <div className="px-2.5 py-2 font-mono text-[9.5px] text-[var(--text-muted)]">
+                    {catalystsLoading
+                      ? 'Fetching live RSS crypto catalysts...'
+                      : 'No fresh headlines within 36h window.'}
+                  </div>
+                ) : (
+                  catalysts.slice(0, 5).map((item, idx) => (
+                    <a
+                      key={`${item.url}-${idx}`}
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid={`catalyst-item-${idx}`}
+                      className="block px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-surface)]"
+                    >
+                      <div className="flex items-start justify-between gap-1.5 text-[10.5px] leading-snug text-[var(--text-primary)]">
+                        <span className="min-w-0 break-words">{item.title}</span>
+                        <ExternalLink className="mt-0.5 h-2.5 w-2.5 shrink-0 text-[var(--text-muted)]" />
+                      </div>
+                      <div className="mt-0.5 flex items-center justify-between font-mono text-[8.5px] tabular-nums text-[var(--text-muted)]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className={
+                              item.relevance === 'SYMBOL'
+                                ? 'text-[var(--accent-macro)]'
+                                : item.relevance === 'MACRO'
+                                  ? 'text-[var(--accent-inflow)]'
+                                  : 'text-[var(--text-muted)]'
+                            }
+                          >
+                            {item.relevance}
+                          </span>
+                          <span>· {item.source}</span>
+                        </span>
+                        <span>{item.ageLabel}</span>
+                      </div>
+                    </a>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
         </section>
       )}
 
@@ -1052,6 +1230,73 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
           className="flex flex-1 flex-col overflow-hidden"
           data-testid="sidebar-panel-ledger"
         >
+          {/* Collapsible Desk Rules (N/3) Memory Strip */}
+          <div
+            className="border-b border-[var(--border-hairline)] bg-[var(--bg-app)]"
+            data-testid="ledger-desk-rules-section"
+          >
+            <button
+              type="button"
+              onClick={() => setDeskRulesOpen((prev) => !prev)}
+              aria-expanded={deskRulesOpen}
+              data-testid="ledger-desk-rules-toggle"
+              className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-[9.5px] tracking-[0.05em] transition-colors hover:bg-[var(--bg-surface)]"
+            >
+              <span className="inline-flex items-center gap-1.5 text-[var(--accent-macro)]">
+                {deskRulesOpen ? (
+                  <ChevronDown className="h-3 w-3 shrink-0" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0" />
+                )}
+                <span>
+                  Desk Rules ({deskRules.length}/{MAX_DESK_RULES})
+                </span>
+              </span>
+              <span className="text-[9px] text-[var(--text-muted)]">
+                {deskRulesOpen ? 'HIDE' : 'MEMORY'}
+              </span>
+            </button>
+
+            {deskRulesOpen && (
+              <div
+                data-testid="ledger-desk-rules-list"
+                className="border-t border-[var(--border-hairline)]/70 bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[10px]"
+              >
+                {deskRules.length === 0 ? (
+                  <div className="text-[9.5px] text-[var(--text-muted)]">
+                    No active Desk Rules yet. Use Tutor &ldquo;Reflect &amp; Update Rules&rdquo; to distill one.
+                  </div>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {deskRules.map((rule, idx) => (
+                      <li
+                        key={rule.id}
+                        data-testid={`desk-rule-item-${idx}`}
+                        className="flex items-start justify-between gap-2 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-[10px] leading-snug text-[var(--text-primary)]"
+                      >
+                        <span className="min-w-0 break-words">
+                          <span className="mr-1 text-[var(--accent-macro)]">#{idx + 1}</span>
+                          {rule.text}
+                        </span>
+                        {onDeleteDeskRule && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteDeskRule(rule.id)}
+                            data-testid={`delete-desk-rule-${rule.id}`}
+                            aria-label={`Delete Desk Rule ${idx + 1}`}
+                            className="shrink-0 cursor-pointer border border-[var(--border-hairline)] p-0.5 text-[var(--text-muted)] transition-colors hover:border-[var(--accent-outflow)]/50 hover:text-[var(--accent-outflow)]"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Upgraded Discipline + Standardized R-Multiple & Fee-Cliff Analytics Strip */}
           <div
             className="grid grid-cols-2 gap-px border-b border-[var(--border-hairline)] bg-[var(--border-hairline)] font-mono tabular-nums"
@@ -1156,7 +1401,172 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
             </div>
           </div>
 
-          {/* Scrollable Closed FIFO Trade Table (click row to inspect frozen Gate 0-5 Audit Snapshot) */}
+          {/* Collapsible Attribution & UTC Rollups Section */}
+          <div
+            className="border-b border-[var(--border-hairline)] bg-[var(--bg-app)]"
+            data-testid="ledger-attribution-section"
+          >
+            <button
+              type="button"
+              onClick={() => setAttributionOpen((prev) => !prev)}
+              aria-expanded={attributionOpen}
+              data-testid="ledger-attribution-toggle"
+              className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-[9.5px] tracking-[0.05em] transition-colors hover:bg-[var(--bg-surface)]"
+            >
+              <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+                {attributionOpen ? (
+                  <ChevronDown className="h-3 w-3 shrink-0 text-[var(--accent-macro)]" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0 text-[var(--accent-macro)]" />
+                )}
+                <span>Attribution &amp; Rollups</span>
+              </span>
+              <span className="text-[8.5px] text-[var(--text-muted)]">
+                {attributionOpen ? 'HIDE' : 'SECTOR · PLAYBOOK · UTC'}
+              </span>
+            </button>
+
+            {attributionOpen && (
+              <div
+                data-testid="ledger-attribution-panel"
+                className="border-t border-[var(--border-hairline)]/70 bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[9.5px] tabular-nums"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div
+                    className="inline-flex border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5"
+                    role="group"
+                    aria-label="Attribution grouping"
+                  >
+                    {(
+                      [
+                        { id: 'SECTOR', label: 'Sector' },
+                        { id: 'PLAYBOOK', label: 'Playbook' },
+                        { id: 'UTC', label: 'UTC Rollup' },
+                      ] as const
+                    ).map((pill) => {
+                      const active = attributionView === pill.id;
+                      return (
+                        <button
+                          key={pill.id}
+                          type="button"
+                          onClick={() => setAttributionView(pill.id)}
+                          data-testid={`attr-pill-${pill.id.toLowerCase()}`}
+                          className={`cursor-pointer px-2 py-0.5 text-[8.5px] transition-colors ${
+                            active
+                              ? 'bg-[var(--bg-elevated)] font-semibold text-[var(--text-primary)]'
+                              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {pill.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {attributionView === 'UTC' && (
+                    <div
+                      className="inline-flex border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5"
+                      role="group"
+                      aria-label="UTC rollup granularity"
+                    >
+                      {(
+                        [
+                          { id: 'UTC_DAY', label: 'D' },
+                          { id: 'UTC_WEEK', label: 'W' },
+                          { id: 'UTC_MONTH', label: 'M' },
+                        ] as const
+                      ).map((g) => (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => setUtcGranularity(g.id)}
+                          data-testid={`utc-granularity-${g.label.toLowerCase()}`}
+                          className={`cursor-pointer px-1.5 py-0.5 text-[8.5px] transition-colors ${
+                            utcGranularity === g.id
+                              ? 'bg-[var(--bg-elevated)] font-semibold text-[var(--accent-macro)]'
+                              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {g.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {attributionReport.buckets.length === 0 ? (
+                  <div className="mt-2 text-[9px] text-[var(--text-muted)]">
+                    Close at least 1 FIFO lot to populate attribution buckets.
+                  </div>
+                ) : (
+                  <div className="mt-2 max-h-[150px] space-y-1.5 overflow-y-auto pr-0.5">
+                    {(() => {
+                      const maxAbsR = Math.max(
+                        ...attributionReport.buckets.map((b) => Math.abs(b.netR)),
+                        0.25
+                      );
+                      return attributionReport.buckets.map((bucket) => {
+                        const barWidthPct = Math.min(100, (Math.abs(bucket.netR) / maxAbsR) * 100);
+                        const isPos = bucket.netR >= 0;
+                        return (
+                          <div
+                            key={bucket.key}
+                            data-testid={`attr-bucket-${bucket.key}`}
+                            className="space-y-0.5"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[9px]">
+                              <span className="truncate text-[var(--text-primary)]">
+                                {bucket.label}
+                              </span>
+                              <span className="shrink-0 space-x-1.5">
+                                <span
+                                  className={
+                                    isPos
+                                      ? 'font-semibold text-[var(--accent-inflow)]'
+                                      : 'font-semibold text-[var(--accent-outflow)]'
+                                  }
+                                >
+                                  {bucket.netR >= 0 ? '+' : ''}
+                                  {bucket.netR.toFixed(2)}R
+                                </span>
+                                {attributionView === 'UTC' ? (
+                                  <span
+                                    className={
+                                      bucket.netPnlUsd >= 0
+                                        ? 'text-[var(--text-secondary)]'
+                                        : 'text-[var(--accent-outflow)]'
+                                    }
+                                  >
+                                    {fmtSignedUsd(bucket.netPnlUsd)}
+                                  </span>
+                                ) : (
+                                  <span className="text-[var(--text-muted)]">
+                                    {bucket.winRatePct.toFixed(0)}% · n={bucket.trades}
+                                  </span>
+                                )}
+                              </span>
+                            </div>
+                            <div className="h-1 w-full bg-[var(--bg-app)]">
+                              <div
+                                className={`h-full ${
+                                  isPos
+                                    ? 'bg-[var(--accent-inflow)]'
+                                    : 'bg-[var(--accent-outflow)]'
+                                }`}
+                                style={{ width: `${Math.max(4, barWidthPct).toFixed(1)}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      });
+                    })()}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Scrollable Closed FIFO Trade Table (grouped by campaign for multi-fill campaigns; click row for frozen Gate 0-5 Audit) */}
           <div className="flex-1 overflow-y-auto px-3 py-2">
             {journalState.closedTrades.length === 0 ? (
               <div className="mt-4 border border-dashed border-[var(--border-hairline)] px-3 py-5 text-center font-mono text-[10px] text-[var(--text-muted)]">
@@ -1164,115 +1574,209 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
               </div>
             ) : (
               <div className="space-y-1.5">
-                {journalState.closedTrades.map((trade: ClosedFifoTrade) => {
-                  const expanded = expandedTradeId === trade.id;
-                  const netColor =
-                    trade.netPnlUsd > 0
+                {closedCampaignGroups.map((group) => {
+                  const renderSingleTradeCard = (trade: ClosedFifoTrade, nested = false) => {
+                    const expanded = expandedTradeId === trade.id;
+                    const netColor =
+                      trade.netPnlUsd > 0
+                        ? 'text-[var(--accent-inflow)]'
+                        : trade.netPnlUsd < 0
+                          ? 'text-[var(--accent-outflow)]'
+                          : 'text-[var(--text-secondary)]';
+                    return (
+                      <div
+                        key={trade.id}
+                        className={`font-mono text-[10px] tabular-nums ${
+                          nested
+                            ? 'border-t border-[var(--border-hairline)]/60 bg-[var(--bg-app)]/70'
+                            : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedTradeId((prev) => (prev === trade.id ? null : trade.id))
+                          }
+                          data-testid={`closed-trade-row-${trade.id}`}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-elevated)]"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {expanded ? (
+                              <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                            )}
+                            <span
+                              className={
+                                trade.side === 'LONG'
+                                  ? 'text-[var(--accent-inflow)]'
+                                  : 'text-[var(--accent-outflow)]'
+                              }
+                            >
+                              {trade.side}
+                            </span>
+                            <span className="truncate text-[var(--text-primary)]">{trade.symbol}</span>
+                            <span
+                              className={`border px-1 py-px text-[8.5px] ${
+                                trade.executionClass === 'DISCRETIONARY_OVERRIDE'
+                                  ? 'border-[var(--accent-outflow)]/40 text-[var(--accent-outflow)]'
+                                  : 'border-[var(--accent-inflow)]/40 text-[var(--accent-inflow)]'
+                              }`}
+                            >
+                              {trade.executionClass === 'DISCRETIONARY_OVERRIDE' ? 'OVR' : 'DISC'}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {typeof trade.netR === 'number' && Number.isFinite(trade.netR) && (
+                              <span
+                                className={`border px-1 py-px text-[8.5px] ${
+                                  trade.netR >= 0
+                                    ? 'border-[var(--accent-inflow)]/40 text-[var(--accent-inflow)]'
+                                    : 'border-[var(--accent-outflow)]/40 text-[var(--accent-outflow)]'
+                                }`}
+                              >
+                                {trade.netR >= 0 ? '+' : ''}
+                                {trade.netR.toFixed(2)}R
+                              </span>
+                            )}
+                            <span className={`font-semibold ${netColor}`}>
+                              {fmtSignedUsd(trade.netPnlUsd)}
+                            </span>
+                          </div>
+                        </button>
+
+                        <div className="flex items-center justify-between border-t border-[var(--border-hairline)]/60 px-2.5 py-1 text-[9.5px] text-[var(--text-muted)]">
+                          <span className="truncate">
+                            {trade.qty.toFixed(4)} · {fmtPrice(trade.entryPrice)} → {fmtPrice(trade.exitPrice)}
+                          </span>
+                          <span className="shrink-0">
+                            {trade.sector ? `${trade.sector} · ` : ''}Drag ${(trade.feeUsd + trade.slippageUsd).toFixed(2)}
+                          </span>
+                        </div>
+
+                        {expanded && (
+                          <div
+                            data-testid={`closed-trade-audit-${trade.id}`}
+                            className="border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-2 text-[9.5px] text-[var(--text-secondary)]"
+                          >
+                            <div className="flex items-center justify-between text-[9px] tracking-[0.06em] text-[var(--accent-macro)]">
+                              <span>FROZEN GATE 0–5 AUDIT SNAPSHOT</span>
+                              {trade.playbook && <span>{trade.playbook}</span>}
+                            </div>
+                            <div className="mt-1 grid grid-cols-2 gap-x-2 gap-y-0.5">
+                              <span>Regime: {trade.auditSnapshot.macroRegimeLabel.split('·')[0].trim()}</span>
+                              <span>H_t: {trade.auditSnapshot.hurstAsset?.toFixed(3) ?? '--'}</span>
+                              <span>Z-Score: {trade.auditSnapshot.assetZScore >= 0 ? '+' : ''}{trade.auditSnapshot.assetZScore}σ</span>
+                              <span>R:R: {trade.auditSnapshot.rrRatio?.toFixed(2) ?? '--'}R</span>
+                              <span>POC: {fmtPrice(trade.auditSnapshot.vpPoc)}</span>
+                              <span>Verdict: {trade.auditSnapshot.verdict}</span>
+                            </div>
+                            {trade.auditSnapshot.gates.length > 0 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1">
+                                {trade.auditSnapshot.gates.map((g) => (
+                                  <span
+                                    key={g.gate}
+                                    className={`border px-1 py-px text-[8.5px] ${
+                                      g.status === 'PASS'
+                                        ? 'border-[var(--accent-inflow)]/40 text-[var(--accent-inflow)]'
+                                        : g.status === 'WARN'
+                                          ? 'border-[var(--accent-macro)]/40 text-[var(--accent-macro)]'
+                                          : g.status === 'VETO'
+                                            ? 'border-[var(--accent-outflow)]/40 text-[var(--accent-outflow)]'
+                                            : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
+                                    }`}
+                                  >
+                                    G{g.gate} {g.status}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  };
+
+                  if (!group.isMultiFill) {
+                    return renderSingleTradeCard(group.trades[0], false);
+                  }
+
+                  const campExpanded = expandedCampaignId === group.campaignId;
+                  const campColor =
+                    group.totalNetPnlUsd > 0
                       ? 'text-[var(--accent-inflow)]'
-                      : trade.netPnlUsd < 0
+                      : group.totalNetPnlUsd < 0
                         ? 'text-[var(--accent-outflow)]'
                         : 'text-[var(--text-secondary)]';
+
                   return (
                     <div
-                      key={trade.id}
-                      className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] font-mono text-[10px] tabular-nums"
+                      key={group.campaignId}
+                      className="border border-[var(--accent-macro)]/40 bg-[var(--bg-surface)] font-mono text-[10px] tabular-nums"
                     >
                       <button
                         type="button"
                         onClick={() =>
-                          setExpandedTradeId((prev) => (prev === trade.id ? null : trade.id))
+                          setExpandedCampaignId((prev) =>
+                            prev === group.campaignId ? null : group.campaignId
+                          )
                         }
-                        data-testid={`closed-trade-row-${trade.id}`}
+                        data-testid={`closed-campaign-row-${group.campaignId}`}
                         className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-elevated)]"
                       >
                         <div className="flex min-w-0 items-center gap-1.5">
-                          {expanded ? (
-                            <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                          {campExpanded ? (
+                            <ChevronDown className="h-3 w-3 shrink-0 text-[var(--accent-macro)]" />
                           ) : (
-                            <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                            <ChevronRight className="h-3 w-3 shrink-0 text-[var(--accent-macro)]" />
                           )}
                           <span
                             className={
-                              trade.side === 'LONG'
+                              group.side === 'LONG'
                                 ? 'text-[var(--accent-inflow)]'
                                 : 'text-[var(--accent-outflow)]'
                             }
                           >
-                            {trade.side}
+                            {group.side}
                           </span>
-                          <span className="truncate text-[var(--text-primary)]">{trade.symbol}</span>
-                          <span
-                            className={`border px-1 py-px text-[8.5px] ${
-                              trade.executionClass === 'DISCRETIONARY_OVERRIDE'
-                                ? 'border-[var(--accent-outflow)]/40 text-[var(--accent-outflow)]'
-                                : 'border-[var(--accent-inflow)]/40 text-[var(--accent-inflow)]'
-                            }`}
-                          >
-                            {trade.executionClass === 'DISCRETIONARY_OVERRIDE' ? 'OVR' : 'DISC'}
+                          <span className="truncate font-semibold text-[var(--text-primary)]">
+                            {group.symbol}
+                          </span>
+                          <span className="border border-[var(--accent-macro)]/45 px-1 py-px text-[8px] text-[var(--accent-macro)]">
+                            {group.trades.length} FILLS
                           </span>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
-                          {typeof trade.netR === 'number' && Number.isFinite(trade.netR) && (
+                          {group.totalNetR !== null && (
                             <span
                               className={`border px-1 py-px text-[8.5px] ${
-                                trade.netR >= 0
+                                group.totalNetR >= 0
                                   ? 'border-[var(--accent-inflow)]/40 text-[var(--accent-inflow)]'
                                   : 'border-[var(--accent-outflow)]/40 text-[var(--accent-outflow)]'
                               }`}
                             >
-                              {trade.netR >= 0 ? '+' : ''}
-                              {trade.netR.toFixed(2)}R
+                              {group.totalNetR >= 0 ? '+' : ''}
+                              {group.totalNetR.toFixed(2)}R
                             </span>
                           )}
-                          <span className={`font-semibold ${netColor}`}>
-                            {fmtSignedUsd(trade.netPnlUsd)}
+                          <span className={`font-semibold ${campColor}`}>
+                            {fmtSignedUsd(group.totalNetPnlUsd)}
                           </span>
                         </div>
                       </button>
 
-                      <div className="flex items-center justify-between border-t border-[var(--border-hairline)]/60 px-2.5 py-1 text-[9.5px] text-[var(--text-muted)]">
+                      <div className="flex items-center justify-between border-t border-[var(--border-hairline)]/60 px-2.5 py-1 text-[9px] text-[var(--text-muted)]">
                         <span>
-                          {trade.qty.toFixed(4)} · {fmtPrice(trade.entryPrice)} → {fmtPrice(trade.exitPrice)}
+                          CAMPAIGN · {group.sector} · {group.playbook}
                         </span>
-                        <span>Drag ${(trade.feeUsd + trade.slippageUsd).toFixed(2)}</span>
+                        <span>
+                          {group.totalQty.toFixed(4)} · Drag ${group.totalDragUsd.toFixed(2)}
+                        </span>
                       </div>
 
-                      {expanded && (
-                        <div
-                          data-testid={`closed-trade-audit-${trade.id}`}
-                          className="border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-2 text-[9.5px] text-[var(--text-secondary)]"
-                        >
-                          <div className="text-[9px] tracking-[0.06em] text-[var(--accent-macro)]">
-                            FROZEN GATE 0–5 AUDIT SNAPSHOT
-                          </div>
-                          <div className="mt-1 grid grid-cols-2 gap-x-2 gap-y-0.5">
-                            <span>Regime: {trade.auditSnapshot.macroRegimeLabel.split('·')[0].trim()}</span>
-                            <span>H_t: {trade.auditSnapshot.hurstAsset?.toFixed(3) ?? '--'}</span>
-                            <span>Z-Score: {trade.auditSnapshot.assetZScore >= 0 ? '+' : ''}{trade.auditSnapshot.assetZScore}σ</span>
-                            <span>R:R: {trade.auditSnapshot.rrRatio?.toFixed(2) ?? '--'}R</span>
-                            <span>POC: {fmtPrice(trade.auditSnapshot.vpPoc)}</span>
-                            <span>Verdict: {trade.auditSnapshot.verdict}</span>
-                          </div>
-                          {trade.auditSnapshot.gates.length > 0 && (
-                            <div className="mt-1.5 flex flex-wrap gap-1">
-                              {trade.auditSnapshot.gates.map((g) => (
-                                <span
-                                  key={g.gate}
-                                  className={`border px-1 py-px text-[8.5px] ${
-                                    g.status === 'PASS'
-                                      ? 'border-[var(--accent-inflow)]/40 text-[var(--accent-inflow)]'
-                                      : g.status === 'WARN'
-                                        ? 'border-[var(--accent-macro)]/40 text-[var(--accent-macro)]'
-                                        : g.status === 'VETO'
-                                          ? 'border-[var(--accent-outflow)]/40 text-[var(--accent-outflow)]'
-                                          : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
-                                  }`}
-                                >
-                                  G{g.gate} {g.status}
-                                </span>
-                              ))}
-                            </div>
-                          )}
+                      {campExpanded && (
+                        <div data-testid={`closed-campaign-fills-${group.campaignId}`}>
+                          {group.trades.map((tr) => renderSingleTradeCard(tr, true))}
                         </div>
                       )}
                     </div>

@@ -29,8 +29,13 @@ import type {
   VolumeProfileResult,
 } from '../quant/types';
 import type { BacktestTrade } from '../quant/backtestEngine';
+import type { ExpectedMoveResult } from '../quant/expectedMove';
 import { computeVolumeProfile } from '../quant/volumeProfile';
-import { computeLotUnrealizedPnl, type PaperLot } from '../services/paperJournal';
+import {
+  computeLotUnrealizedPnl,
+  type OpenCampaignSummary,
+  type PaperLot,
+} from '../services/paperJournal';
 import { useTheme } from '../context/ThemeContext';
 import { getCanvasTheme } from '../theme/palettes';
 import type { RebalanceCanvasLevels } from './InfernoLabPanel';
@@ -41,6 +46,7 @@ export interface InfernoOverlayVisibility {
   orderBlocks: boolean;
   volumeProfile: boolean;
   gannSq9: boolean;
+  expectedMove: boolean;
 }
 
 export interface Gate5CanvasPreview {
@@ -68,6 +74,8 @@ interface InfernoQuantCanvasProps {
   onRemoveAnnotation?: (id: string) => void;
   onClearAnnotations?: () => void;
   openLots?: PaperLot[];
+  openCampaigns?: OpenCampaignSummary[];
+  expectedMove?: ExpectedMoveResult | null;
   g5Preview?: Gate5CanvasPreview | null;
   g5PreviewHovered?: boolean;
   backtestTrades?: BacktestTrade[];
@@ -80,6 +88,19 @@ const WALL_STRIP_WIDTH = 10;
 const WALL_STRIP_GAP = 2;
 const TIME_AXIS_HEIGHT = 24;
 const TOP_PADDING = 36;
+
+/**
+ * Pure vertical collision guard for right-axis price tags.
+ * Returns true if `targetY` falls within `minSeparationPx` (default 20px) of any occupied Y coordinate.
+ */
+export function hasAxisPillCollision(
+  targetY: number,
+  occupiedYs: readonly number[],
+  minSeparationPx = 20
+): boolean {
+  if (!Number.isFinite(targetY)) return true;
+  return occupiedYs.some((y) => Number.isFinite(y) && Math.abs(targetY - y) < minSeparationPx);
+}
 
 interface CrosshairState {
   x: number;
@@ -134,6 +155,8 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
   onRemoveAnnotation,
   onClearAnnotations,
   openLots = [],
+  openCampaigns = [],
+  expectedMove = null,
   g5Preview = null,
   g5PreviewHovered = false,
   backtestTrades = [],
@@ -172,6 +195,8 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
     overlays,
     aiAnnotations,
     openLots,
+    openCampaigns,
+    expectedMove,
     g5Preview,
     g5PreviewHovered,
     backtestTrades,
@@ -208,6 +233,8 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
       overlays,
       aiAnnotations,
       openLots,
+      openCampaigns,
+      expectedMove,
       g5Preview,
       g5PreviewHovered,
       backtestTrades,
@@ -890,6 +917,150 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
           }
         }
 
+        // 5c-ii. Campaign Dynamic Net Break-Even Line (dotted gold #D4A853 for multi-lot or partially-trimmed campaigns)
+        const symbolMultiCampaigns = (state.openCampaigns ?? []).filter(
+          (c) => c.symbol === state.symbol && c.isMultiLeg
+        );
+        for (const camp of symbolMultiCampaigns) {
+          const linePrice = camp.isHouseMoney ? camp.avgEntry : camp.netBreakEvenPrice;
+          if (!Number.isFinite(linePrice) || linePrice <= 0) continue;
+          const beY = Math.round(priceToY(linePrice, bounds, plot)) + 0.5;
+          if (beY < plot.top || beY > plot.bottom) continue;
+
+          ctx.save();
+          ctx.strokeStyle = palette.macro;
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(plot.left, beY);
+          ctx.lineTo(plot.right, beY);
+          ctx.stroke();
+          ctx.restore();
+
+          const beTag = camp.isHouseMoney
+            ? `NET BE · HOUSE MONEY (AVG ${formatAxisPrice(camp.avgEntry)})`
+            : `AVG / NET BE ${formatAxisPrice(camp.netBreakEvenPrice)}`;
+          ctx.font = '600 9px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(beTag).width;
+          const tagX = Math.max(plot.left + 8, plot.right - tw - 16);
+          ctx.fillStyle = palette.bgTooltip;
+          ctx.fillRect(tagX - 4, beY - 13, tw + 8, 12);
+          ctx.strokeStyle = `rgba(${macroRgb}, 0.65)`;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(tagX - 3.5, beY - 12.5, tw + 7, 11);
+          ctx.fillStyle = palette.macro;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(beTag, tagX, beY - 2);
+        }
+
+        // 5c-iii. Optional Keyless 1D / 1W Crypto Expected Move Envelope (default OFF, toggled via [ EM 1D/1W ])
+        if (
+          state.overlays.expectedMove &&
+          state.expectedMove &&
+          state.expectedMove.symbol === state.symbol
+        ) {
+          const em = state.expectedMove;
+          const y1dUp = priceToY(em.upper1d, bounds, plot);
+          const y1dDn = priceToY(em.lower1d, bounds, plot);
+          const y1wUp = priceToY(em.upper1w, bounds, plot);
+          const y1wDn = priceToY(em.lower1w, bounds, plot);
+
+          // Subtle right-edge translucent 1D EM bracket
+          const bracketTop = Math.max(plot.top, Math.min(plot.bottom, y1dUp));
+          const bracketBot = Math.max(plot.top, Math.min(plot.bottom, y1dDn));
+          if (bracketBot - bracketTop > 2) {
+            const bracketW = Math.min(40, plot.width * 0.08);
+            ctx.fillStyle = `rgba(${macroRgb}, ${isLight ? '0.09' : '0.07'})`;
+            ctx.fillRect(plot.right - bracketW, bracketTop, bracketW, bracketBot - bracketTop);
+            ctx.fillStyle = `rgba(${macroRgb}, 0.35)`;
+            ctx.fillRect(plot.right - 2, bracketTop, 2, bracketBot - bracketTop);
+          }
+
+          const emLines: Array<{
+            y: number;
+            label: string;
+            stroke: string;
+            textColor: string;
+            dash: number[];
+          }> = [
+            {
+              y: y1dUp,
+              label: `+1D EM (+${em.em1dPct.toFixed(1)}%)`,
+              stroke: `rgba(${macroRgb}, 0.56)`,
+              textColor: palette.macro,
+              dash: [4, 4],
+            },
+            {
+              y: y1dDn,
+              label: `-1D EM (-${em.em1dPct.toFixed(1)}%)`,
+              stroke: `rgba(${macroRgb}, 0.56)`,
+              textColor: palette.macro,
+              dash: [4, 4],
+            },
+            {
+              y: y1wUp,
+              label: `+1W EM (+${em.em1wPct.toFixed(1)}%)`,
+              stroke: `rgba(${macroRgb}, 0.30)`,
+              textColor: palette.textMuted,
+              dash: [2, 5],
+            },
+            {
+              y: y1wDn,
+              label: `-1W EM (-${em.em1wPct.toFixed(1)}%)`,
+              stroke: `rgba(${macroRgb}, 0.30)`,
+              textColor: palette.textMuted,
+              dash: [2, 5],
+            },
+          ];
+
+          let drawnEmLines = 0;
+          for (const line of emLines) {
+            if (!Number.isFinite(line.y) || line.y < plot.top + 4 || line.y > plot.bottom - 4) {
+              continue;
+            }
+            drawnEmLines += 1;
+            const ly = Math.round(line.y) + 0.5;
+            ctx.save();
+            ctx.strokeStyle = line.stroke;
+            ctx.lineWidth = 1;
+            ctx.setLineDash(line.dash);
+            ctx.beginPath();
+            ctx.moveTo(plot.left, ly);
+            ctx.lineTo(plot.right, ly);
+            ctx.stroke();
+            ctx.restore();
+
+            ctx.font = '9px "JetBrains Mono", monospace';
+            const tw = ctx.measureText(line.label).width;
+            const lx = Math.max(plot.left + 8, plot.right - tw - 12);
+            ctx.fillStyle = palette.bgPill;
+            ctx.fillRect(lx - 3, ly - 11, tw + 6, 10.5);
+            ctx.fillStyle = line.textColor;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(line.label, lx, ly - 1.5);
+          }
+
+          // Compact corner summary pill when zoomed tightly inside the 1D EM envelope
+          if (drawnEmLines < 2) {
+            const emSummary = `EM · 1D ±${em.em1dPct.toFixed(1)}% (${formatAxisPrice(em.lower1d)}–${formatAxisPrice(em.upper1d)}) · 1W ±${em.em1wPct.toFixed(1)}%`;
+            ctx.font = '9px "JetBrains Mono", monospace';
+            const tw = ctx.measureText(emSummary).width;
+            const px = plot.left + 8;
+            const py = plot.bottom - 22;
+            ctx.fillStyle = palette.bgTooltip;
+            ctx.fillRect(px, py, tw + 10, 16);
+            ctx.strokeStyle = `rgba(${macroRgb}, 0.45)`;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(px + 0.5, py + 0.5, tw + 9, 15);
+            ctx.fillStyle = palette.macro;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(emSummary, px + 5, py + 8);
+          }
+        }
+
         // 5d. Distinct Zero-Hallucination AI Annotation Layer (Trendlines, S/R, Pinned VP, Pinned OB/FVG)
         if (state.aiAnnotations && state.aiAnnotations.length > 0) {
           for (const ann of state.aiAnnotations) {
@@ -1398,10 +1569,29 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
         }
 
         // Live Open FIFO Position Unrealized PnL Tag on Right Axis
+        // Enforce >= 20px vertical separation against live price pill, active crosshair pill, and prior PNL tags.
+        // If within 20px, suppress the right-axis PNL pill because unrealized PNL already renders inline on the dashed ENTRY line.
+        const occupiedAxisYs: number[] = [];
+        if (livePriceY >= plot.top && livePriceY <= plot.bottom) {
+          occupiedAxisYs.push(livePriceY);
+        }
+        if (
+          ch.active &&
+          ch.x >= plot.left &&
+          ch.x <= plot.right &&
+          ch.y >= plot.top &&
+          ch.y <= plot.bottom
+        ) {
+          occupiedAxisYs.push(ch.y);
+        }
+
         if (symbolOpenLots.length > 0) {
           for (const lot of symbolOpenLots.slice(0, 2)) {
             const lotY = priceToY(lot.entryPrice, bounds, plot);
             if (lotY < plot.top + 8 || lotY > plot.bottom - 8) continue;
+            if (hasAxisPillCollision(lotY, occupiedAxisYs, 20)) continue;
+            occupiedAxisYs.push(lotY);
+
             const uPnl = computeLotUnrealizedPnl(lot, latestCandle.close);
             const sign = uPnl >= 0 ? '+' : '-';
             const pnlLabel = `${sign}$${Math.abs(uPnl) >= 1000 ? `${(Math.abs(uPnl) / 1000).toFixed(1)}k` : Math.abs(uPnl).toFixed(0)}`;
@@ -1415,6 +1605,33 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             ctx.textBaseline = 'middle';
             ctx.fillStyle = uPnl >= 0 ? palette.inflow : palette.outflow;
             ctx.fillText(`PNL ${pnlLabel}`, priceAxisX + 4, lotY);
+          }
+        }
+
+        // Right-axis gold pill for active multi-leg campaign Dynamic Net Break-Even (respecting 20px collision guard)
+        if (symbolMultiCampaigns.length > 0) {
+          for (const camp of symbolMultiCampaigns.slice(0, 1)) {
+            const bePx = camp.isHouseMoney ? camp.avgEntry : camp.netBreakEvenPrice;
+            if (!Number.isFinite(bePx) || bePx <= 0) continue;
+            const beY = priceToY(bePx, bounds, plot);
+            if (beY < plot.top + 8 || beY > plot.bottom - 8) continue;
+            if (hasAxisPillCollision(beY, occupiedAxisYs, 20)) continue;
+            occupiedAxisYs.push(beY);
+
+            ctx.fillStyle = palette.macroBg;
+            ctx.fillRect(priceAxisX + 1, Math.round(beY - 7), PRICE_AXIS_WIDTH - 2, 14);
+            ctx.strokeStyle = palette.macro;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(priceAxisX + 1.5, Math.round(beY - 6.5), PRICE_AXIS_WIDTH - 3, 13);
+            ctx.font = '600 8.5px "JetBrains Mono", monospace';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = palette.macro;
+            ctx.fillText(
+              camp.isHouseMoney ? 'HOUSE $' : `BE ${formatAxisPrice(camp.netBreakEvenPrice)}`,
+              priceAxisX + 4,
+              beY
+            );
           }
         }
 

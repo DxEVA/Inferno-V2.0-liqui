@@ -644,7 +644,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   System Diagnostics Runner
                 </div>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                  Non-destructive self-test across Inferno Core math, FIFO sandbox, live feeds, and geometry/layout integrity.
+                  Non-destructive self-test across Inferno Core math, FIFO sandbox, live feeds, geometry/layout, and Agent/Memory guardrails.
                 </p>
               </div>
               <button
@@ -680,6 +680,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                     <span className={`border px-1.5 py-0.5 ${auditBadgeClass(auditReport.suites.suiteD_geometryAndLayout.status)}`}>
                       D:UI/GEO {auditReport.suites.suiteD_geometryAndLayout.status}
+                    </span>
+                    <span
+                      data-testid="settings-audit-suite-e"
+                      className={`border px-1.5 py-0.5 ${auditBadgeClass(auditReport.suites.suiteE_memoryAndAgent.status)}`}
+                    >
+                      E:AGENT {auditReport.suites.suiteE_memoryAndAgent.status}
+                    </span>
+                    <span
+                      data-testid="settings-audit-suite-f"
+                      className={`border px-1.5 py-0.5 ${auditBadgeClass(auditReport.suites.suiteF_attributionEmCatalysts.status)}`}
+                    >
+                      F:ATTR/EM {auditReport.suites.suiteF_attributionEmCatalysts.status}
                     </span>
                     <span className="text-[var(--text-muted)]">{auditReport.durationMs}ms</span>
                   </div>

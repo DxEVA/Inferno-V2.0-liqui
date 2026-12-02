@@ -15,7 +15,17 @@ import type {
 } from '../quant/types';
 import type { DashboardSnapshot } from '../types/liquidity';
 import type { CryptoSectorTutorSummary } from './cryptoSectorFlow';
-import type { PaperFillRecord } from './paperJournal';
+import {
+  formatCatalystsForTutor,
+  type CryptoCatalystItem,
+} from './newsFeed';
+import type {
+  LedgerReportData,
+  LedgerReportGroupBy,
+  LedgerReportMetric,
+  PaperFillRecord,
+} from './paperJournal';
+import type { TradeMemoryContext } from './tradeMemory';
 
 export interface TutorGateTelemetry {
   gate: number;
@@ -84,6 +94,8 @@ export interface TutorTelemetryContext {
   riskDirection?: TradeDirection | null;
   gates: TutorGateTelemetry[];
   recentFills: TutorFillTelemetry[];
+  openLotsCount?: number;
+  closedTradesCount?: number;
   cryptoFearGreed?: {
     value: number;
     classification: string;
@@ -121,11 +133,52 @@ export interface TutorTelemetryContext {
     outlierSharePct: number;
     pyramiding: boolean;
   } | null;
+  expectedMove?: {
+    em1dPct: number;
+    em1wPct: number;
+    tp1Outside1dEm: boolean;
+    tp1EmMultiple?: number | null;
+  } | null;
+  catalysts?: Array<Pick<CryptoCatalystItem, 'title' | 'source' | 'ageLabel' | 'relevance'>>;
 }
 
 export type TutorRichAttachment =
   | { kind: 'crane_audit'; audit: CraneAuditCardData }
-  | { kind: 'crane_radar'; radar: CraneRadarTableData };
+  | { kind: 'crane_radar'; radar: CraneRadarTableData }
+  | { kind: 'ledger_report'; report: LedgerReportData };
+
+export interface TutorTraceEntry {
+  kind: 'telemetry' | 'memory' | 'tool' | 'llm' | 'offline' | 'loop_guard' | 'claim_check';
+  step?: number;
+  label: string;
+  toolName?: string;
+  symbol?: string;
+  args?: Record<string, unknown>;
+  output?: Record<string, unknown>;
+  durationMs?: number;
+  status?: 'PASS' | 'VERIFIED' | 'CHECK' | 'SKIPPED' | 'OK' | 'ERROR';
+}
+
+export interface TutorUsageSummary {
+  promptTokenCount: number;
+  candidatesTokenCount: number;
+  thoughtsTokenCount: number;
+  totalTokenCount: number;
+  promptTokens: number;
+  outputTokens: number;
+}
+
+export interface MentorClaimAudit {
+  verified: boolean;
+  note: string;
+  checkedHurst?: number | null;
+  checkedState?: string | null;
+}
+
+export interface AgentWireContent {
+  role: 'user' | 'model';
+  parts: unknown[];
+}
 
 export interface TutorChatMessage {
   id: string;
@@ -133,11 +186,20 @@ export interface TutorChatMessage {
   text: string;
   engine?: 'GEMINI' | 'OFFLINE';
   model?: string;
+  requestedModel?: string;
+  fallbackUsed?: boolean;
   executedTools?: string[];
   richAttachments?: TutorRichAttachment[];
+  trace?: TutorTraceEntry[];
+  usage?: TutorUsageSummary;
+  claimAudit?: MentorClaimAudit;
+  totalDurationMs?: number;
+  memoryHits?: number;
+  stepCount?: number;
   timestamp: number;
 }
 
+export const MAX_STEPS = 4;
 export const DEFAULT_TUTOR_MODEL = 'gemini-4-hydrogen';
 export const TUTOR_MODEL_STORAGE_KEY = 'liquidity_radar_tutor_model_v1';
 
@@ -151,13 +213,13 @@ const RETIRED_STORED_MODELS = new Set([
   'gemini-pro',
 ]);
 
-export const SOCRATIC_SYSTEM_INSTRUCTION = `You are a senior Jane Street quantitative trading desk mentor running strict maieutic (Socratic) interrogation with live chart annotation and Crane Strike quant engine tools.
+export const SOCRATIC_SYSTEM_INSTRUCTION = `You are a senior Jane Street quantitative trading desk mentor running strict maieutic (Socratic) interrogation with live chart annotation, Crane Strike quant engine, and Trade Memory tools.
 
 HARD RULES (NEVER VIOLATE):
 1. NEVER give buy, sell, long, short, or position-sizing recommendations.
 2. NEVER quote raw JSON property names, camelCase keys, snake_case enum tokens, or code syntax. NEVER use backticks or identifiers like hurstRegime, cvd1sUsd, spreadBps, rrRatio, nearestObDistPct, RANDOM_WALK_VETO, or DISCRETIONARY_OVERRIDE.
-3. NEVER invent or guess price coordinates, Crane scores, Hurst values, or gate verdicts. Use chart tools (mark_trendline, mark_support_resistance, mark_volume_profile, mark_order_blocks, clear_annotations) to snap live chart geometry, run_crane_strike_audit to evaluate any Binance USDT pair through the exact 6-gate engine, and scan_crane_radar to scan and rank the institutional crypto roster.
-4. When tools have executed and returned exact coordinates or Crane Strike audit/radar results, summarize the key finding briefly in 1 plain-English sentence using the exact returned numbers, then ask ONE razor-sharp Socratic question testing whether the setup actually holds positive expectancy against Gate 0 macro flow, Fear & Greed sentiment, Hurst H_t, and active vetoes.
+3. NEVER invent or guess price coordinates, Crane scores, Hurst values, historical trade stats, or gate verdicts. Use chart tools (mark_trendline, mark_support_resistance, mark_volume_profile, mark_order_blocks, clear_annotations) to snap live chart geometry, run_crane_strike_audit to evaluate any Binance USDT pair through the exact 6-gate engine, scan_crane_radar to scan and rank the institutional crypto roster, render_ledger_report to chart ledger attribution by sector/playbook/symbol/UTC rollup, query_trade_memory to inspect condition-ranked historical trades, and save_desk_lesson to persist a concise Desk Rule (max 3) or trade post-mortem.
+4. When tools have executed and returned exact coordinates, trade memory stats, ledger attribution reports, or Crane Strike audit/radar results, summarize the key finding briefly in 1 plain-English sentence using the exact returned numbers, then ask ONE razor-sharp Socratic question testing whether the setup actually holds positive expectancy against Gate 0 macro flow, Fear & Greed sentiment, Hurst H_t, historical Desk Rules, and active vetoes.
 5. Speak in clean, terse institutional trading English (for example: "Hurst is 0.535—dead inside the random-walk band", "1s CVD is -$493", "spread is 0.002 bps", "a discretionary override").
 6. Reply in STRICTLY 2 to 3 sharp, plain-prose sentences (zero bullet lists, zero textbook lectures, zero praise for weak reasoning) grounded in the exact live numbers supplied in the desk telemetry briefing, and end EVERY response with ONE pointed Socratic question.`;
 
@@ -262,6 +324,8 @@ export function buildTutorTelemetryContext(params: {
   cvd1sUsd: number;
   craneStrike: CraneStrikeResult | null;
   fills: PaperFillRecord[];
+  openLotsCount?: number;
+  closedTradesCount?: number;
   cryptoFearGreed?: {
     value: number;
     classification: string;
@@ -276,6 +340,8 @@ export function buildTutorTelemetryContext(params: {
   cryptoSectorFlow?: CryptoSectorTutorSummary | null;
   ledgerStats?: TutorTelemetryContext['ledgerStats'];
   lastBacktestSummary?: TutorTelemetryContext['lastBacktestSummary'];
+  expectedMove?: TutorTelemetryContext['expectedMove'];
+  catalysts?: TutorTelemetryContext['catalysts'];
 }): TutorTelemetryContext {
   const tier1ZScores = params.snapshot.ratios
     .filter((r) => r.tier === 'tier1')
@@ -390,11 +456,16 @@ export function buildTutorTelemetryContext(params: {
       verdictAtFill: f.auditSnapshot.verdict,
       vetoedByGate: f.auditSnapshot.vetoedByGate,
     })),
+    openLotsCount: params.openLotsCount ?? 0,
+    closedTradesCount:
+      params.closedTradesCount ?? params.ledgerStats?.totalClosedCount ?? 0,
     cryptoFearGreed: params.cryptoFearGreed ?? null,
     tradfiSentiment: params.tradfiSentiment ?? null,
     cryptoSectorFlow: params.cryptoSectorFlow ?? null,
     ledgerStats: params.ledgerStats ?? null,
     lastBacktestSummary: params.lastBacktestSummary ?? null,
+    expectedMove: params.expectedMove ?? null,
+    catalysts: params.catalysts ? params.catalysts.slice(0, 3) : undefined,
   };
 }
 
@@ -597,6 +668,23 @@ export function formatTelemetryForMentorPrompt(t: TutorTelemetryContext): string
     lines.push(
       `Latest Local Zero-Lookahead Backtest (${strategyLabel} on ${bt.symbol} ${bt.interval}, ${bt.barsEvaluated} bars): ${bt.tradesCount} trades, ${bt.winRatePct.toFixed(1)}% win rate, Net ${netSign}${bt.netR.toFixed(2)}R vs. Gross ${grossSign}${bt.grossR.toFixed(2)}R, fee and slippage drag -${bt.feeDragR.toFixed(2)}R ($${bt.feeDragUsd.toFixed(0)}), max drawdown -${bt.maxDrawdownR.toFixed(2)}R, single-trade outlier share ${bt.outlierSharePct.toFixed(1)}%.`
     );
+  }
+
+  if (t.expectedMove) {
+    const em = t.expectedMove;
+    const tpNote = em.tp1Outside1dEm
+      ? ` — Gate 5 TP1 sits ${em.tp1EmMultiple ? `${em.tp1EmMultiple.toFixed(1)}x ` : ''}outside the 1D expected move`
+      : '';
+    lines.push(
+      `Realized Expected Move (UTC open): 1D ±${em.em1dPct.toFixed(2)}%, 1W ±${em.em1wPct.toFixed(2)}%${tpNote}.`
+    );
+  }
+
+  if (t.catalysts && t.catalysts.length > 0) {
+    const formatted = formatCatalystsForTutor(t.catalysts);
+    if (formatted) {
+      lines.push(`Live Catalysts: ${formatted}`);
+    }
   }
 
   return lines.join('\n');
@@ -823,6 +911,84 @@ export function generateOfflineToolSocraticReply(
   return `${confirmation} Given ${regimeShort} macro flow and Hurst at ${hurstStr} on ${ctx.symbol} ${ctx.interval}, what exact order-flow absorption print at those snapped coordinates proves institutional defense rather than a liquidity sweep?`;
 }
 
+/**
+ * Deterministic offline intent parser for inline LumosConjure ledger attribution charts.
+ * Matches prompts like "chart my ledger", "chart ledger edge", "performance by sector",
+ * "compare override vs crane", "utc rollup", "by playbook", "by symbol".
+ */
+export function parseOfflineLedgerReportCommand(prompt: string): TutorToolCallItem | null {
+  const lower = prompt.toLowerCase();
+  const isLedgerChartIntent =
+    lower.includes('chart my ledger') ||
+    lower.includes('chart ledger') ||
+    lower.includes('ledger edge') ||
+    lower.includes('ledger report') ||
+    lower.includes('ledger attribution') ||
+    lower.includes('performance by sector') ||
+    lower.includes('performance by playbook') ||
+    lower.includes('performance by symbol') ||
+    lower.includes('compare override') ||
+    lower.includes('override vs crane') ||
+    lower.includes('utc rollup') ||
+    lower.includes('daily rollup') ||
+    lower.includes('weekly rollup') ||
+    lower.includes('monthly rollup') ||
+    lower.includes('pnl rollup') ||
+    (lower.includes('attribution') && (lower.includes('sector') || lower.includes('playbook') || lower.includes('ledger')));
+
+  if (!isLedgerChartIntent) return null;
+
+  let groupBy: LedgerReportGroupBy = 'PLAYBOOK';
+  if (lower.includes('sector')) {
+    groupBy = 'SECTOR';
+  } else if (lower.includes('symbol') || lower.includes('pair') || lower.includes('coin')) {
+    groupBy = 'SYMBOL';
+  } else if (lower.includes('monthly') || lower.includes('month')) {
+    groupBy = 'UTC_MONTH';
+  } else if (lower.includes('weekly') || lower.includes('week')) {
+    groupBy = 'UTC_WEEK';
+  } else if (lower.includes('daily') || lower.includes('day') || lower.includes('utc rollup')) {
+    groupBy = 'UTC_DAY';
+  } else if (lower.includes('override') || lower.includes('crane') || lower.includes('playbook') || lower.includes('edge')) {
+    groupBy = 'PLAYBOOK';
+  }
+
+  let metric: LedgerReportMetric = 'NET_R';
+  if (lower.includes('win rate') || lower.includes('winrate')) {
+    metric = 'WIN_RATE';
+  } else if (lower.includes('usd') || lower.includes('dollar') || lower.includes('pnl')) {
+    metric = 'NET_PNL_USD';
+  }
+
+  return {
+    name: 'render_ledger_report',
+    args: { groupBy, metric },
+  };
+}
+
+/**
+ * Generates a sharp 2-sentence Socratic critique grounded in an executed LedgerReportData chart.
+ */
+export function generateOfflineLedgerReportSocraticReply(
+  report: LedgerReportData,
+  ctx: TutorTelemetryContext
+): string {
+  const hurstStr = ctx.hurstAsset !== null ? ctx.hurstAsset.toFixed(3) : 'unhydrated';
+  if (report.totalTrades === 0 || report.buckets.length === 0) {
+    return `Your FIFO ledger has 0 closed trades to chart by ${report.groupBy.toLowerCase().replace(/_/g, ' ')} while ${ctx.symbol} sits at Hurst ${hurstStr}. Before logging your first attributed sample, which single playbook rule will you refuse to override even when price moves fast?`;
+  }
+
+  const edgeTxt = report.topEdge
+    ? `${report.topEdge.label} leads at ${report.topEdge.netR >= 0 ? '+' : ''}${report.topEdge.netR.toFixed(2)}R (${report.topEdge.winRatePct.toFixed(0)}% WR, n=${report.topEdge.trades})`
+    : `net ledger sits at ${report.totalNetR >= 0 ? '+' : ''}${report.totalNetR.toFixed(2)}R`;
+  const leakTxt =
+    report.biggestLeak && report.biggestLeak.key !== report.topEdge?.key
+      ? ` while ${report.biggestLeak.label} drags at ${report.biggestLeak.netR >= 0 ? '+' : ''}${report.biggestLeak.netR.toFixed(2)}R (${report.biggestLeak.winRatePct.toFixed(0)}% WR, n=${report.biggestLeak.trades})`
+      : '';
+
+  return `Across ${report.totalTrades} closed FIFO trades (${report.totalNetR >= 0 ? '+' : ''}${report.totalNetR.toFixed(2)}R total), ${edgeTxt}${leakTxt}. With ${ctx.symbol} currently printing Hurst ${hurstStr}, why keep allocating risk to your weakest bucket instead of starving it to zero?`;
+}
+
 export interface TutorToolCallItem {
   id?: string;
   name: string;
@@ -840,13 +1006,263 @@ export type ParsedTutorApiPayload =
       type: 'text';
       reply: string;
       model: string;
+      requestedModel?: string;
+      fallbackUsed?: boolean;
+      usageMetadata?: TutorUsageSummary;
+      finishReason?: string | null;
     }
   | {
       type: 'tool_calls';
       functionCalls: TutorToolCallItem[];
+      rawModelContent?: unknown;
       modelParts: unknown[];
       model: string;
+      requestedModel?: string;
+      fallbackUsed?: boolean;
+      usageMetadata?: TutorUsageSummary;
+      finishReason?: string | null;
     };
+
+export function parseUsageMetadata(raw: unknown): TutorUsageSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as {
+    promptTokenCount?: unknown;
+    candidatesTokenCount?: unknown;
+    thoughtsTokenCount?: unknown;
+    totalTokenCount?: unknown;
+    promptTokens?: unknown;
+    outputTokens?: unknown;
+  };
+  const num = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+
+  const promptTokenCount =
+    obj.promptTokenCount !== undefined ? num(obj.promptTokenCount) : num(obj.promptTokens);
+  const candidatesTokenCount =
+    obj.candidatesTokenCount !== undefined ? num(obj.candidatesTokenCount) : num(obj.outputTokens);
+  const thoughtsTokenCount = num(obj.thoughtsTokenCount);
+  const computedTotal = promptTokenCount + candidatesTokenCount + thoughtsTokenCount;
+  const totalTokenCount =
+    obj.totalTokenCount !== undefined ? Math.max(num(obj.totalTokenCount), computedTotal) : computedTotal;
+
+  if (totalTokenCount === 0 && promptTokenCount === 0 && candidatesTokenCount === 0) {
+    return undefined;
+  }
+  return {
+    promptTokenCount,
+    candidatesTokenCount,
+    thoughtsTokenCount,
+    totalTokenCount,
+    promptTokens: promptTokenCount,
+    outputTokens: candidatesTokenCount,
+  };
+}
+
+/**
+ * Deterministic canonical JSON stringifier with recursively sorted object keys
+ * for Loop Guard duplicate tool call detection.
+ */
+export function stableStringifyArgs(value: unknown): string {
+  if (value === null || value === undefined) return '{}';
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringifyArgs(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringifyArgs(obj[k])}`).join(',')}}`;
+}
+
+export function buildToolDedupeKey(name: string, args?: Record<string, unknown>): string {
+  return `${name}:${stableStringifyArgs(args ?? {})}`;
+}
+
+const VALID_CRANE_STATES = new Set(['STRIKE', 'ARMED', 'STALKING', 'DORMANT']);
+
+/**
+ * Deterministic Claim Guard: scans final Mentor reply for explicit Hurst exponent decimals
+ * (flagging > 0.03 divergence from live telemetry or executed audit cards) and explicit
+ * Crane Strike state labels (ignoring the engine name "Crane Strike").
+ */
+export function verifyMentorClaims(
+  text: string,
+  telemetry: TutorTelemetryContext,
+  richAttachments?: TutorRichAttachment[]
+): MentorClaimAudit {
+  const allowedHursts: number[] = [];
+  if (typeof telemetry.hurstAsset === 'number' && Number.isFinite(telemetry.hurstAsset)) {
+    allowedHursts.push(telemetry.hurstAsset);
+  }
+  if (typeof telemetry.hurstRatio === 'number' && Number.isFinite(telemetry.hurstRatio)) {
+    allowedHursts.push(telemetry.hurstRatio);
+  }
+
+  const allowedStates = new Set<string>();
+  if (VALID_CRANE_STATES.has(telemetry.craneState)) {
+    allowedStates.add(telemetry.craneState);
+  }
+
+  if (Array.isArray(richAttachments)) {
+    for (const att of richAttachments) {
+      if (att.kind === 'crane_audit') {
+        if (Number.isFinite(att.audit.hurst)) allowedHursts.push(att.audit.hurst);
+        if (VALID_CRANE_STATES.has(att.audit.state)) allowedStates.add(att.audit.state);
+      } else if (att.kind === 'crane_radar') {
+        for (const row of att.radar.rows) {
+          if (Number.isFinite(row.hurst)) allowedHursts.push(row.hurst);
+          if (VALID_CRANE_STATES.has(row.state)) allowedStates.add(row.state);
+        }
+      }
+    }
+  }
+
+  const issues: string[] = [];
+  let checkedHurst: number | null = null;
+  let checkedState: string | null = null;
+
+  // 1. Check explicit Hurst claims (e.g., "Hurst is 0.720", "H_t 0.61", "H=0.42")
+  const hurstRegex =
+    /(?:\bhurst\b|\bH_t\b|\bH\s*(?:=|is|at|reads))\s*(?:exponent\s*)?(?:is\s*|at\s*|of\s*|reads?\s*|sits?\s*at\s*|=\s*|:\s*)?(0\.\d{1,4})\b/gi;
+  let hMatch: RegExpExecArray | null;
+  while ((hMatch = hurstRegex.exec(text)) !== null) {
+    const claimed = Number.parseFloat(hMatch[1]);
+    if (!Number.isFinite(claimed)) continue;
+    checkedHurst = claimed;
+    if (allowedHursts.length > 0) {
+      const minDiff = Math.min(...allowedHursts.map((h) => Math.abs(h - claimed)));
+      if (minDiff > 0.03) {
+        issues.push(
+          `Hurst ${claimed.toFixed(3)} diverges from live ${allowedHursts[0].toFixed(3)}`
+        );
+      }
+    }
+  }
+
+  // 2. Check explicit Crane state labels (strip engine name "crane strike" and "strike price" first)
+  const sanitizedForState = text
+    .replace(/crane\s+strike/gi, 'crane_engine')
+    .replace(/strike\s+price/gi, 'option_price');
+
+  const uppercaseStateRegex = /\b(STRIKE|ARMED|STALKING|DORMANT)\b/g;
+  const phrasedStateRegex =
+    /\b(?:state|engine|verdict)\s+(?:is|reads|shows|sits\s+in|flipped\s+to)\s+(strike|armed|stalking|dormant)\b/gi;
+
+  const claimedStates = new Set<string>();
+  let sMatch: RegExpExecArray | null;
+  while ((sMatch = uppercaseStateRegex.exec(sanitizedForState)) !== null) {
+    claimedStates.add(sMatch[1].toUpperCase());
+  }
+  while ((sMatch = phrasedStateRegex.exec(sanitizedForState)) !== null) {
+    claimedStates.add(sMatch[1].toUpperCase());
+  }
+
+  if (claimedStates.size > 0 && allowedStates.size > 0) {
+    for (const claimed of claimedStates) {
+      checkedState = claimed;
+      if (!allowedStates.has(claimed)) {
+        const liveDisplay = Array.from(allowedStates).join('/');
+        issues.push(`State ${claimed} contradicts live ${liveDisplay}`);
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    return {
+      verified: false,
+      note: `Telemetry check: ${issues.join('; ')}.`,
+      checkedHurst,
+      checkedState,
+    };
+  }
+
+  return {
+    verified: true,
+    note: 'Live telemetry verified (Hurst & Crane state consistent).',
+    checkedHurst: checkedHurst ?? (allowedHursts[0] ?? null),
+    checkedState: checkedState ?? (allowedStates.size > 0 ? Array.from(allowedStates)[0] : null),
+  };
+}
+
+export function buildTelemetryTraceEntry(telemetry: TutorTelemetryContext): TutorTraceEntry {
+  const hurstStr =
+    typeof telemetry.hurstAsset === 'number' && Number.isFinite(telemetry.hurstAsset)
+      ? telemetry.hurstAsset.toFixed(3)
+      : 'n/a';
+  const fgVal =
+    telemetry.cryptoFearGreed && Number.isFinite(telemetry.cryptoFearGreed.value)
+      ? `${telemetry.cryptoFearGreed.value}`
+      : 'n/a';
+  const gate0Short = telemetry.macroRegime.split('·')[0].trim() || telemetry.macroRegime;
+  return {
+    kind: 'telemetry',
+    label: `${telemetry.symbol} ${telemetry.interval} · H_t ${hurstStr} · ${telemetry.craneState} · F&G ${fgVal} · Gate 0 ${gate0Short}`,
+    status: 'OK',
+    output: {
+      symbol: telemetry.symbol,
+      interval: telemetry.interval,
+      hurst: telemetry.hurstAsset,
+      craneState: telemetry.craneState,
+      craneScore: telemetry.craneScore,
+      fearGreed: telemetry.cryptoFearGreed?.value ?? null,
+      gate0Stage: gate0Short,
+    },
+  };
+}
+
+export function buildMemoryTraceEntry(
+  tradeMemory: TradeMemoryContext | null | undefined,
+  openLotsCount = 0
+): TutorTraceEntry {
+  const safeOpenLots = Math.max(0, Math.floor(openLotsCount));
+  const openSuffix =
+    safeOpenLots > 0 ? ` · ${safeOpenLots} open ${safeOpenLots === 1 ? 'lot' : 'lots'}` : '';
+
+  if (!tradeMemory) {
+    const label =
+      safeOpenLots > 0
+        ? `0 matched closed trades (0 closed${openSuffix}) · 0/3 Desk Rules`
+        : '0 matched closed trades · 0% nearest-20 WR · 0/3 Desk Rules';
+    return {
+      kind: 'memory',
+      label,
+      status: 'OK',
+      output: {
+        totalClosedTrades: 0,
+        openLotsCount: safeOpenLots,
+        matchedNearestCount: 0,
+        nearest20Sample: 0,
+        nearest20WinRatePct: 0,
+        activeRulesCount: 0,
+      },
+    };
+  }
+  const st = tradeMemory.nearest20Stats;
+  const hits = tradeMemory.nearest3.length;
+  const avgSign = st.avgNetR >= 0 ? '+' : '';
+  const summary =
+    st.sampleSize > 0
+      ? `Matched ${hits} nearest / ${st.sampleSize} similar (${st.winRatePct.toFixed(0)}% nearest-20 WR, avg ${avgSign}${st.avgNetR.toFixed(2)}R${openSuffix}) · ${tradeMemory.activeRules.length}/3 Desk Rules`
+      : tradeMemory.totalClosedTrades === 0 && safeOpenLots > 0
+        ? `0 matched closed trades (0 closed${openSuffix}) · ${tradeMemory.activeRules.length}/3 Desk Rules`
+        : `0 matched closed trades (${tradeMemory.totalClosedTrades} closed${openSuffix} · 0% nearest-20 WR) · ${tradeMemory.activeRules.length}/3 Desk Rules`;
+  return {
+    kind: 'memory',
+    label: summary,
+    status: 'OK',
+    output: {
+      totalClosedTrades: tradeMemory.totalClosedTrades,
+      openLotsCount: safeOpenLots,
+      matchedNearestCount: hits,
+      nearestSample: st.sampleSize,
+      winRatePct: st.winRatePct,
+      avgNetR: st.avgNetR,
+      overrideLossRatePct: st.overrideLossRatePct,
+      activeRulesCount: tradeMemory.activeRules.length,
+    },
+  };
+}
 
 export function parseTutorApiPayload(params: {
   rawText: string;
@@ -871,9 +1287,14 @@ export function parseTutorApiPayload(params: {
     reply?: unknown;
     text?: unknown;
     model?: unknown;
+    requestedModel?: unknown;
+    fallbackUsed?: unknown;
     error?: unknown;
     functionCalls?: unknown;
+    rawModelContent?: unknown;
     modelParts?: unknown;
+    usageMetadata?: unknown;
+    finishReason?: unknown;
   } | null = null;
 
   if (trimmed.length > 0) {
@@ -883,9 +1304,14 @@ export function parseTutorApiPayload(params: {
         reply?: unknown;
         text?: unknown;
         model?: unknown;
+        requestedModel?: unknown;
+        fallbackUsed?: unknown;
         error?: unknown;
         functionCalls?: unknown;
+        rawModelContent?: unknown;
         modelParts?: unknown;
+        usageMetadata?: unknown;
+        finishReason?: unknown;
       };
     } catch {
       if (!params.ok) {
@@ -909,6 +1335,16 @@ export function parseTutorApiPayload(params: {
     typeof parsed?.model === 'string' && parsed.model.trim().length > 0
       ? parsed.model.trim()
       : params.fallbackModel;
+  const requestedModel =
+    typeof parsed?.requestedModel === 'string' && parsed.requestedModel.trim().length > 0
+      ? parsed.requestedModel.trim()
+      : undefined;
+  const fallbackUsed =
+    typeof parsed?.fallbackUsed === 'boolean'
+      ? parsed.fallbackUsed
+      : Boolean(requestedModel && resolvedModel !== requestedModel);
+  const usageMetadata = parseUsageMetadata(parsed?.usageMetadata);
+  const finishReason = typeof parsed?.finishReason === 'string' ? parsed.finishReason : null;
 
   if (
     parsed?.type === 'tool_calls' &&
@@ -918,8 +1354,13 @@ export function parseTutorApiPayload(params: {
     return {
       type: 'tool_calls',
       functionCalls: parsed.functionCalls as TutorToolCallItem[],
+      rawModelContent: parsed.rawModelContent,
       modelParts: Array.isArray(parsed.modelParts) ? parsed.modelParts : [],
       model: resolvedModel,
+      requestedModel,
+      fallbackUsed,
+      usageMetadata,
+      finishReason,
     };
   }
 
@@ -936,7 +1377,15 @@ export function parseTutorApiPayload(params: {
     );
   }
 
-  return { type: 'text', reply, model: resolvedModel };
+  return {
+    type: 'text',
+    reply,
+    model: resolvedModel,
+    requestedModel,
+    fallbackUsed,
+    usageMetadata,
+    finishReason,
+  };
 }
 
 export function parseTutorApiResponse(params: {
@@ -986,113 +1435,464 @@ export interface TutorToolExecutionBundle {
   richAttachments?: TutorRichAttachment[];
 }
 
+export interface RequestGeminiTutorResult {
+  reply: string;
+  model: string;
+  requestedModel: string;
+  fallbackUsed: boolean;
+  executedTools: string[];
+  richAttachments?: TutorRichAttachment[];
+  trace: TutorTraceEntry[];
+  usage?: TutorUsageSummary;
+  claimAudit: MentorClaimAudit;
+  totalDurationMs: number;
+  memoryHits: number;
+  stepCount: number;
+}
+
+const CHART_MARKING_TOOL_NAMES = new Set([
+  'mark_trendline',
+  'mark_support_resistance',
+  'mark_volume_profile',
+  'mark_order_blocks',
+]);
+
+function normalizeTutorSymbolHint(raw?: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!cleaned) return null;
+  if (cleaned === 'GOLD' || cleaned === 'XAU' || cleaned === 'XAUUSD') return 'PAXGUSDT';
+  return cleaned.endsWith('USDT') ? cleaned : `${cleaned}USDT`;
+}
+
 /**
- * Calls the server-side Gemini endpoint (/api/tutor) with full 2-phase function calling:
- * Phase 1 ('chat') -> if Gemini emits tool_calls, executes them deterministically on live local
- * chart/quant engines (async supported for on-demand Binance kline audits & radar scans) ->
- * Phase 2 ('tool_result') sends exact numbers back for the final Socratic reply.
+ * Calls the server-side Gemini endpoint (/api/tutor) using a bounded multi-step tool chaining
+ * protocol (MAX_STEPS = 4) with verbatim `rawModelContent` preservation (including `thought`,
+ * `thoughtSignature`, and `functionCall.id`), cross-symbol tool chaining propagation, Loop Guard
+ * deduplication, Claim Guard verification, and structured Reasoning Trace telemetry.
+ * Never sends client API keys.
  */
 export async function requestGeminiTutorReply(params: {
   prompt: string;
   model: string;
   telemetry: TutorTelemetryContext;
   history: Array<{ role: 'user' | 'mentor'; text: string }>;
+  tradeMemory?: TradeMemoryContext | null;
   onExecuteToolCalls?: (
     calls: TutorToolCallItem[]
   ) => Promise<TutorToolExecutionBundle> | TutorToolExecutionBundle;
-}): Promise<{
-  reply: string;
-  model: string;
-  executedTools: string[];
-  richAttachments?: TutorRichAttachment[];
-}> {
+  transport?: typeof fetch;
+}): Promise<RequestGeminiTutorResult> {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const fetchImpl = params.transport ?? fetch;
+
   const requestedModel = (params.model || '').trim() || DEFAULT_TUTOR_MODEL;
   const activeModel = RETIRED_STORED_MODELS.has(requestedModel.toLowerCase())
     ? DEFAULT_TUTOR_MODEL
     : requestedModel;
 
+  const trimmedPrompt = params.prompt.trim();
   const trimmedHistory = params.history.slice(-6);
 
-  const res1 = await fetch('/api/tutor', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      mode: 'chat',
-      prompt: params.prompt.trim(),
-      model: activeModel,
-      telemetry: params.telemetry,
-      history: trimmedHistory,
-    }),
+  // Build stateless multi-turn Gemini wire contents array
+  const contents: AgentWireContent[] = trimmedHistory
+    .filter((m) => typeof m.text === 'string' && m.text.trim().length > 0)
+    .map((m) => ({
+      role: m.role === 'mentor' ? 'model' : 'user',
+      parts: [{ text: m.text.trim() }],
+    }));
+  contents.push({
+    role: 'user',
+    parts: [{ text: trimmedPrompt }],
   });
 
-  const rawText1 = await res1.text();
-  const phase1 = parseTutorApiPayload({
-    rawText: rawText1,
-    status: res1.status,
-    ok: res1.ok,
-    contentType: res1.headers.get('content-type'),
-    fallbackModel: activeModel,
-  });
+  const trace: TutorTraceEntry[] = [
+    buildTelemetryTraceEntry(params.telemetry),
+    buildMemoryTraceEntry(params.tradeMemory, params.telemetry.openLotsCount ?? 0),
+  ];
+  const memoryHits = params.tradeMemory?.nearest3.length ?? 0;
 
-  if (phase1.type === 'text') {
-    return { reply: phase1.reply, model: phase1.model, executedTools: [] };
-  }
+  const executedCallKeys = new Set<string>();
+  const executedTools: string[] = [];
+  const allSummaries: string[] = [];
+  const allRichAttachments: TutorRichAttachment[] = [];
 
-  // Phase 2: Execute deterministic local chart / Crane Strike tools and send exact data back
-  const executed: TutorToolExecutionBundle = params.onExecuteToolCalls
-    ? await params.onExecuteToolCalls(phase1.functionCalls)
-    : {
-        functionResponses: phase1.functionCalls.map((fc) => ({
-          id: fc.id,
+  let totalPromptTokenCount = 0;
+  let totalCandidatesTokenCount = 0;
+  let totalThoughtsTokenCount = 0;
+  let totalTokenCount = 0;
+  let hasUsage = false;
+  let currentModel = activeModel;
+  let fallbackUsed = false;
+  let turnTargetSymbol: string | null = null;
+  let lastModelParts: unknown[] | undefined;
+  let lastFunctionResponses: TutorToolResponseItem[] | undefined;
+
+  const compactAnchorTelemetry = {
+    symbol: params.telemetry.symbol,
+    interval: params.telemetry.interval,
+    livePrice: params.telemetry.livePrice,
+    hurstAsset: params.telemetry.hurstAsset,
+    craneState: params.telemetry.craneState,
+    activeLens: params.telemetry.activeLens,
+  };
+
+  const recordUsage = (u?: TutorUsageSummary) => {
+    if (!u) return;
+    totalPromptTokenCount += u.promptTokenCount;
+    totalCandidatesTokenCount += u.candidatesTokenCount;
+    totalThoughtsTokenCount += u.thoughtsTokenCount;
+    totalTokenCount += u.totalTokenCount;
+    hasUsage = true;
+  };
+
+  const finalizeResult = (
+    reply: string,
+    resolvedModel: string,
+    stepCount: number
+  ): RequestGeminiTutorResult => {
+    const richAttachments = allRichAttachments.length > 0 ? allRichAttachments : undefined;
+    const claimAudit = verifyMentorClaims(reply, params.telemetry, richAttachments);
+    trace.push({
+      kind: 'claim_check',
+      label: claimAudit.verified ? `VERIFIED — ${claimAudit.note}` : claimAudit.note,
+      status: claimAudit.verified ? 'VERIFIED' : 'CHECK',
+    });
+    const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    return {
+      reply,
+      model: resolvedModel,
+      requestedModel: activeModel,
+      fallbackUsed: fallbackUsed || resolvedModel !== activeModel,
+      executedTools,
+      richAttachments,
+      trace,
+      usage: hasUsage
+        ? {
+            promptTokenCount: totalPromptTokenCount,
+            candidatesTokenCount: totalCandidatesTokenCount,
+            thoughtsTokenCount: totalThoughtsTokenCount,
+            totalTokenCount,
+            promptTokens: totalPromptTokenCount,
+            outputTokens: totalCandidatesTokenCount,
+          }
+        : undefined,
+      claimAudit,
+      totalDurationMs: Math.max(0, Math.round(endedAt - startedAt)),
+      memoryHits,
+      stepCount,
+    };
+  };
+
+  let step = 0;
+  while (step < MAX_STEPS) {
+    // Full telemetry & tradeMemory are sent once on step 0; steps 2-4 send only a lean anchor to slash token overhead.
+    const requestBody: Record<string, unknown> =
+      step === 0
+        ? {
+            mode: 'chat',
+            step,
+            forceFinalText: false,
+            prompt: trimmedPrompt,
+            model: currentModel,
+            telemetry: params.telemetry,
+            tradeMemory: params.tradeMemory ?? null,
+            history: trimmedHistory,
+            contents,
+          }
+        : {
+            mode: 'tool_result',
+            step,
+            forceFinalText: false,
+            prompt: trimmedPrompt,
+            model: currentModel,
+            telemetry: compactAnchorTelemetry,
+            contents,
+            ...(lastModelParts ? { modelParts: lastModelParts } : {}),
+            ...(lastFunctionResponses ? { functionResponses: lastFunctionResponses } : {}),
+          };
+
+    const llmT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const res = await fetchImpl('/api/tutor', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    const rawText = await res.text();
+    const llmT1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const llmMs = Math.max(0, Math.round(llmT1 - llmT0));
+
+    const payload = parseTutorApiPayload({
+      rawText,
+      status: res.status,
+      ok: res.ok,
+      contentType: res.headers.get('content-type'),
+      fallbackModel: currentModel,
+    });
+    if (payload.fallbackUsed || payload.model !== activeModel) {
+      fallbackUsed = true;
+    }
+    currentModel = payload.model;
+    recordUsage(payload.usageMetadata);
+
+    if (payload.type === 'text') {
+      const tokNote = payload.usageMetadata
+        ? ` · ${payload.usageMetadata.totalTokenCount.toLocaleString()} tok`
+        : '';
+      trace.push({
+        kind: 'llm',
+        step: step + 1,
+        toolName: currentModel,
+        label: `Synthesized Socratic reply via ${currentModel} in ${llmMs}ms${tokNote}`,
+        durationMs: llmMs,
+        status: 'OK',
+        ...(payload.usageMetadata
+          ? {
+              output: {
+                promptTokenCount: payload.usageMetadata.promptTokenCount,
+                candidatesTokenCount: payload.usageMetadata.candidatesTokenCount,
+                thoughtsTokenCount: payload.usageMetadata.thoughtsTokenCount,
+                totalTokenCount: payload.usageMetadata.totalTokenCount,
+              },
+            }
+          : {}),
+      });
+      return finalizeResult(payload.reply, currentModel, step + 1);
+    }
+
+    // Execute tool calls deterministically with cross-symbol chaining & Loop Guard deduplication
+    const stepFunctionResponses: TutorToolResponseItem[] = [];
+
+    for (const fc of payload.functionCalls) {
+      const rawArgsObj = fc.args && typeof fc.args === 'object' ? { ...fc.args } : {};
+      const explicitSymbol = normalizeTutorSymbolHint(rawArgsObj.symbol);
+
+      // Propagate target symbol from earlier run_crane_strike_audit in the same turn to chart-marking tools
+      let effectiveArgs = rawArgsObj;
+      let resolvedTargetSymbol: string | undefined = explicitSymbol ?? undefined;
+
+      if (fc.name === 'run_crane_strike_audit' && explicitSymbol) {
+        turnTargetSymbol = explicitSymbol;
+      } else if (CHART_MARKING_TOOL_NAMES.has(fc.name)) {
+        if (explicitSymbol) {
+          effectiveArgs = { ...rawArgsObj, symbol: explicitSymbol };
+          turnTargetSymbol = explicitSymbol;
+          resolvedTargetSymbol = explicitSymbol;
+        } else if (turnTargetSymbol && turnTargetSymbol !== params.telemetry.symbol) {
+          effectiveArgs = { ...rawArgsObj, symbol: turnTargetSymbol };
+          resolvedTargetSymbol = turnTargetSymbol;
+        } else {
+          resolvedTargetSymbol = params.telemetry.symbol;
+        }
+      }
+
+      const effectiveCall: TutorToolCallItem = {
+        ...fc,
+        args: effectiveArgs,
+      };
+      const dedupeKey = buildToolDedupeKey(fc.name, effectiveArgs);
+
+      if (executedCallKeys.has(dedupeKey)) {
+        const skippedResponse: Record<string, unknown> = {
+          status: 'LOOP_GUARD_SKIPPED',
+          note: 'Already executed in this turn; synthesize your Socratic critique from the earlier result.',
+        };
+        stepFunctionResponses.push({
+          ...(fc.id ? { id: fc.id } : {}),
           name: fc.name,
-          response: { ok: false, error: 'Quant tool handler unavailable on active view.' },
-        })),
-        summaries: [],
+          response: skippedResponse,
+        });
+        trace.push({
+          kind: 'loop_guard',
+          step: step + 1,
+          toolName: fc.name,
+          symbol: resolvedTargetSymbol,
+          label: `${fc.name} intercepted by Loop Guard (duplicate args)`,
+          args: effectiveArgs,
+          output: skippedResponse,
+          durationMs: 0,
+          status: 'SKIPPED',
+        });
+        continue;
+      }
+
+      executedCallKeys.add(dedupeKey);
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      let bundle: TutorToolExecutionBundle;
+      if (params.onExecuteToolCalls) {
+        try {
+          bundle = await params.onExecuteToolCalls([effectiveCall]);
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : 'Tool execution error.';
+          bundle = {
+            functionResponses: [
+              {
+                ...(fc.id ? { id: fc.id } : {}),
+                name: fc.name,
+                response: { ok: false, error: errMsg },
+              },
+            ],
+            summaries: [`${fc.name} error: ${errMsg}`],
+          };
+        }
+      } else {
+        bundle = {
+          functionResponses: [
+            {
+              ...(fc.id ? { id: fc.id } : {}),
+              name: fc.name,
+              response: { ok: false, error: 'Quant tool handler unavailable on active view.' },
+            },
+          ],
+          summaries: [],
+        };
+      }
+      const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const durationMs = Math.max(0, Math.round(t1 - t0));
+
+      executedTools.push(fc.name);
+      if (bundle.summaries.length > 0) {
+        allSummaries.push(...bundle.summaries);
+      }
+      if (bundle.richAttachments && bundle.richAttachments.length > 0) {
+        allRichAttachments.push(...bundle.richAttachments);
+      }
+
+      const fr = bundle.functionResponses[0] ?? {
+        ...(fc.id ? { id: fc.id } : {}),
+        name: fc.name,
+        response: { ok: true },
       };
 
-  const res2 = await fetch('/api/tutor', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      mode: 'tool_result',
-      prompt: params.prompt.trim(),
-      model: phase1.model,
-      telemetry: params.telemetry,
-      history: trimmedHistory,
-      modelParts: phase1.modelParts,
-      functionResponses: executed.functionResponses,
-    }),
-  });
+      const returnedSymbol = normalizeTutorSymbolHint(fr.response?.symbol);
+      if (fc.name === 'run_crane_strike_audit' && returnedSymbol) {
+        turnTargetSymbol = returnedSymbol;
+      }
+      const traceSymbol =
+        returnedSymbol ??
+        resolvedTargetSymbol ??
+        (CHART_MARKING_TOOL_NAMES.has(fc.name) ? params.telemetry.symbol : undefined);
 
-  const rawText2 = await res2.text();
-  const phase2 = parseTutorApiPayload({
-    rawText: rawText2,
-    status: res2.status,
-    ok: res2.ok,
-    contentType: res2.headers.get('content-type'),
-    fallbackModel: phase1.model,
-  });
+      stepFunctionResponses.push({
+        ...(fr.id ? { id: fr.id } : fc.id ? { id: fc.id } : {}),
+        name: fr.name || fc.name,
+        response: fr.response,
+      });
 
-  if (phase2.type === 'text') {
-    return {
-      reply: phase2.reply,
-      model: phase2.model,
-      executedTools: phase1.functionCalls.map((fc) => fc.name),
-      richAttachments: executed.richAttachments,
-    };
+      const isErr = fr.response?.ok === false || typeof fr.response?.error === 'string';
+      trace.push({
+        kind: 'tool',
+        step: step + 1,
+        toolName: fc.name,
+        ...(traceSymbol ? { symbol: traceSymbol } : {}),
+        label: bundle.summaries[0] ?? `${fc.name} executed`,
+        args: effectiveArgs,
+        output: fr.response,
+        durationMs,
+        status: isErr ? 'ERROR' : 'OK',
+      });
+    }
+
+    // Preserve EXACT untouched candidate.content (thought, thoughtSignature, functionCall.id) verbatim
+    const preservedModelContent: AgentWireContent =
+      payload.rawModelContent &&
+      typeof payload.rawModelContent === 'object' &&
+      'parts' in payload.rawModelContent &&
+      Array.isArray((payload.rawModelContent as { parts?: unknown }).parts)
+        ? (payload.rawModelContent as AgentWireContent)
+        : { role: 'model', parts: payload.modelParts };
+
+    contents.push(preservedModelContent);
+    contents.push({
+      role: 'user',
+      parts: stepFunctionResponses.map((fr) => ({
+        functionResponse: {
+          ...(fr.id ? { id: fr.id } : {}),
+          name: fr.name,
+          response: fr.response,
+        },
+      })),
+    });
+
+    lastModelParts = Array.isArray(preservedModelContent.parts)
+      ? preservedModelContent.parts
+      : payload.modelParts;
+    lastFunctionResponses = stepFunctionResponses;
+    step += 1;
   }
 
-  // Fallback if model tries nested tool calls: synthesize clean deterministic Socratic response
-  return {
-    reply: generateOfflineToolSocraticReply(executed.summaries, params.telemetry),
-    model: phase1.model,
-    executedTools: phase1.functionCalls.map((fc) => fc.name),
-    richAttachments: executed.richAttachments,
+  // Step cap reached (step === MAX_STEPS): force final text synthesis with tools disabled & lean anchor
+  const finalBody: Record<string, unknown> = {
+    mode: 'tool_result',
+    step: MAX_STEPS,
+    forceFinalText: true,
+    prompt: trimmedPrompt,
+    model: currentModel,
+    telemetry: compactAnchorTelemetry,
+    contents,
+    ...(lastModelParts ? { modelParts: lastModelParts } : {}),
+    ...(lastFunctionResponses ? { functionResponses: lastFunctionResponses } : {}),
   };
+
+  try {
+    const finalLlmT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const finalRes = await fetchImpl('/api/tutor', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(finalBody),
+    });
+    const finalRawText = await finalRes.text();
+    const finalLlmT1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const finalLlmMs = Math.max(0, Math.round(finalLlmT1 - finalLlmT0));
+
+    const finalPayload = parseTutorApiPayload({
+      rawText: finalRawText,
+      status: finalRes.status,
+      ok: finalRes.ok,
+      contentType: finalRes.headers.get('content-type'),
+      fallbackModel: currentModel,
+    });
+    if (finalPayload.fallbackUsed || finalPayload.model !== activeModel) {
+      fallbackUsed = true;
+    }
+    currentModel = finalPayload.model;
+    recordUsage(finalPayload.usageMetadata);
+    if (finalPayload.type === 'text') {
+      const tokNote = finalPayload.usageMetadata
+        ? ` · ${finalPayload.usageMetadata.totalTokenCount.toLocaleString()} tok`
+        : '';
+      trace.push({
+        kind: 'llm',
+        step: MAX_STEPS,
+        toolName: currentModel,
+        label: `Step-cap final synthesis via ${currentModel} in ${finalLlmMs}ms${tokNote}`,
+        durationMs: finalLlmMs,
+        status: 'OK',
+      });
+      return finalizeResult(finalPayload.reply, currentModel, MAX_STEPS);
+    }
+  } catch {
+    // Fall through cleanly to deterministic synthesis below
+  }
+
+  trace.push({
+    kind: 'offline',
+    step: MAX_STEPS,
+    label: 'Deterministic local fallback synthesis after step cap',
+    durationMs: 0,
+    status: 'OK',
+  });
+
+  return finalizeResult(
+    generateOfflineToolSocraticReply(allSummaries, params.telemetry),
+    currentModel,
+    MAX_STEPS
+  );
 }

@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  FunctionCallingConfigMode,
   GoogleGenAI,
   Type,
   type Content,
@@ -16,6 +17,18 @@ import {
   SOCRATIC_SYSTEM_INSTRUCTION,
   type TutorTelemetryContext,
 } from './src/services/socraticTutorService';
+import {
+  formatTradeMemoryForMentorPrompt,
+  type TradeMemoryContext,
+} from './src/services/tradeMemory';
+import {
+  CRYPTO_RSS_FEEDS,
+  NEWS_CACHE_TTL_MS,
+  parseRssXml,
+  sanitizeNewsSymbol,
+  scoreAndFilterCatalysts,
+  type RawRssCatalystItem,
+} from './src/services/newsFeed';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,6 +55,11 @@ const TUTOR_CHART_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        symbol: {
+          type: Type.STRING,
+          description:
+            'Optional Binance Spot USDT pair (e.g. AVAXUSDT, SOLUSDT). If different from the active chart, automatically switches Inferno Desk and hydrates candles before marking.',
+        },
         direction: {
           type: Type.STRING,
           enum: ['DESCENDING', 'ASCENDING', 'AUTO'],
@@ -63,6 +81,11 @@ const TUTOR_CHART_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        symbol: {
+          type: Type.STRING,
+          description:
+            'Optional Binance Spot USDT pair (e.g. AVAXUSDT, SOLUSDT). If different from the active chart, automatically switches Inferno Desk and hydrates candles before marking.',
+        },
         maxLevels: {
           type: Type.NUMBER,
           description: 'Maximum number of separated S/R zones to draw (default 4).',
@@ -81,6 +104,11 @@ const TUTOR_CHART_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        symbol: {
+          type: Type.STRING,
+          description:
+            'Optional Binance Spot USDT pair (e.g. AVAXUSDT, SOLUSDT). If different from the active chart, automatically switches Inferno Desk and hydrates candles before marking.',
+        },
         scope: {
           type: Type.STRING,
           enum: ['1000B', 'VIEW'],
@@ -105,6 +133,11 @@ const TUTOR_CHART_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        symbol: {
+          type: Type.STRING,
+          description:
+            'Optional Binance Spot USDT pair (e.g. AVAXUSDT, SOLUSDT). If different from the active chart, automatically switches Inferno Desk and hydrates candles before marking.',
+        },
         side: {
           type: Type.STRING,
           enum: ['BULL', 'BEAR', 'BOTH'],
@@ -176,6 +209,67 @@ const TUTOR_CHART_TOOLS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: 'query_trade_memory',
+    description:
+      'Queries the trader’s local condition-ranked FIFO trade memory matcher for the nearest historical setups, win rate, average Net R, override loss rate, active Desk Rules, and recent post-mortems.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: {
+          type: Type.STRING,
+          description: 'Optional Binance USDT symbol filter (e.g. BTCUSDT, ETHUSDT). Omit to match across all symbols.',
+        },
+        overridesOnly: {
+          type: Type.BOOLEAN,
+          description: 'If true, restrict memory matching strictly to historical discretionary override trades.',
+        },
+      },
+    },
+  },
+  {
+    name: 'save_desk_lesson',
+    description:
+      'Saves a concise, falsifiable Desk Rule (strictly capped at 3 active rules, replacing oldest when full) and/or updates a specific closed trade’s post-mortem lesson (capped at 5 recent post-mortems).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        rule: {
+          type: Type.STRING,
+          description: 'Concise 1-sentence operational Desk Rule distilled from closed-trade evidence.',
+        },
+        tradeId: {
+          type: Type.STRING,
+          description: 'Optional closed trade ID (e.g. TRD-...) whose post-mortem lesson should be saved or refined.',
+        },
+        postMortem: {
+          type: Type.STRING,
+          description: 'Concise 1-sentence post-mortem lesson for the specified tradeId.',
+        },
+      },
+    },
+  },
+  {
+    name: 'render_ledger_report',
+    description:
+      'Computes deterministic FIFO ledger attribution grouped by SECTOR, PLAYBOOK, SYMBOL, UTC_DAY, or UTC_WEEK and renders an inline diverging horizontal bar chart inside the Mentor stream.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        groupBy: {
+          type: Type.STRING,
+          enum: ['SECTOR', 'PLAYBOOK', 'SYMBOL', 'UTC_DAY', 'UTC_WEEK'],
+          description: 'Grouping dimension for closed FIFO trade attribution.',
+        },
+        metric: {
+          type: Type.STRING,
+          enum: ['NET_R', 'WIN_RATE', 'NET_PNL_USD'],
+          description: 'Primary ranking and bar metric (default NET_R).',
+        },
+      },
+      required: ['groupBy'],
+    },
+  },
 ];
 
 function getServerGeminiApiKey(): string | null {
@@ -198,6 +292,7 @@ function createGeminiClient(apiKey: string): GoogleGenAI {
 function buildDeskPromptText(params: {
   prompt: string;
   telemetry?: unknown;
+  tradeMemory?: unknown;
   history?: unknown;
 }): string {
   const historyLines = Array.isArray(params.history)
@@ -227,15 +322,125 @@ function buildDeskPromptText(params: {
       ? formatTelemetryForMentorPrompt(params.telemetry as TutorTelemetryContext)
       : 'Live telemetry unavailable.';
 
+  const memoryBriefing =
+    params.tradeMemory &&
+    typeof params.tradeMemory === 'object' &&
+    'nearest20Stats' in params.tradeMemory
+      ? formatTradeMemoryForMentorPrompt(params.tradeMemory as TradeMemoryContext)
+      : '';
+
   return [
     'LIVE DESK TELEMETRY BRIEFING:',
     telemetryBriefing,
+    memoryBriefing ? `\n${memoryBriefing}` : '',
     historyLines ? `\nRECENT DIALOGUE:\n${historyLines}` : '',
     `\nTRADER MESSAGE:\n${params.prompt}`,
-    '\nIf the trader asks to draw, mark, pin, highlight, or clear chart levels, invoke the matching chart tool(s). If the trader asks for a Crane Strike audit on the active pair or any other crypto pair, invoke run_crane_strike_audit. If the trader asks to scan the crypto radar or find the best setups across assets, invoke scan_crane_radar. Otherwise respond in 2 to 3 terse, plain-English sentences using exact numbers from the briefing above (zero raw JSON keys, zero backticks, zero bullet lists) and end with ONE sharp Socratic question.',
+    '\nIf the trader asks to draw, mark, pin, highlight, or clear chart levels, invoke the matching chart tool(s). If the trader asks for a Crane Strike audit or multi-asset radar scan, invoke run_crane_strike_audit or scan_crane_radar. If the trader asks to chart or compare ledger performance by sector, playbook, override vs crane, symbol, or UTC rollup, invoke render_ledger_report. If the trader asks to reflect on trade history, post-mortems, or update Desk Rules, invoke query_trade_memory and/or save_desk_lesson. Otherwise respond in 2 to 3 terse, plain-English sentences using exact numbers from the briefing above (zero raw JSON keys, zero backticks, zero bullet lists) and end with ONE sharp Socratic question.',
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+function buildSystemInstructionWithContext(params: {
+  telemetry?: unknown;
+  tradeMemory?: unknown;
+  step?: number;
+}): string {
+  // Steps 2–4 (step >= 1): keep system instruction lean without re-injecting the full telemetry & memory blob
+  if (typeof params.step === 'number' && params.step >= 1) {
+    if (
+      params.telemetry &&
+      typeof params.telemetry === 'object' &&
+      'symbol' in params.telemetry
+    ) {
+      const t = params.telemetry as Partial<TutorTelemetryContext>;
+      const hurstTxt =
+        typeof t.hurstAsset === 'number' && Number.isFinite(t.hurstAsset)
+          ? `H=${t.hurstAsset.toFixed(3)}`
+          : 'H=n/a';
+      const priceTxt =
+        typeof t.livePrice === 'number' && Number.isFinite(t.livePrice)
+          ? `$${Number(t.livePrice.toFixed(2))}`
+          : '';
+      return `${SOCRATIC_SYSTEM_INSTRUCTION}\n\nACTIVE DESK ANCHOR: ${t.symbol ?? 'BTCUSDT'} ${t.interval ?? '15m'} ${priceTxt} (${hurstTxt}, ${t.craneState ?? 'SYNCED'}). Use the compact tool outputs already in the thread; do not re-call identical tools.`;
+    }
+    return SOCRATIC_SYSTEM_INSTRUCTION;
+  }
+
+  const telemetryBriefing =
+    params.telemetry &&
+    typeof params.telemetry === 'object' &&
+    'symbol' in params.telemetry &&
+    'activeLens' in params.telemetry
+      ? formatTelemetryForMentorPrompt(params.telemetry as TutorTelemetryContext)
+      : '';
+
+  const memoryBriefing =
+    params.tradeMemory &&
+    typeof params.tradeMemory === 'object' &&
+    'nearest20Stats' in params.tradeMemory
+      ? formatTradeMemoryForMentorPrompt(params.tradeMemory as TradeMemoryContext)
+      : '';
+
+  if (!telemetryBriefing && !memoryBriefing) {
+    return SOCRATIC_SYSTEM_INSTRUCTION;
+  }
+
+  return [
+    SOCRATIC_SYSTEM_INSTRUCTION,
+    telemetryBriefing ? `\nLIVE DESK TELEMETRY SNAPSHOT:\n${telemetryBriefing}` : '',
+    memoryBriefing ? `\n${memoryBriefing}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function extractUsageSummary(response: {
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    totalTokenCount?: number;
+  };
+}):
+  | {
+      promptTokenCount: number;
+      candidatesTokenCount: number;
+      thoughtsTokenCount: number;
+      totalTokenCount: number;
+      promptTokens: number;
+      outputTokens: number;
+    }
+  | undefined {
+  const u = response.usageMetadata;
+  if (!u) return undefined;
+  const promptTokenCount =
+    typeof u.promptTokenCount === 'number' && Number.isFinite(u.promptTokenCount)
+      ? u.promptTokenCount
+      : 0;
+  const candidatesTokenCount =
+    typeof u.candidatesTokenCount === 'number' && Number.isFinite(u.candidatesTokenCount)
+      ? u.candidatesTokenCount
+      : 0;
+  const thoughtsTokenCount =
+    typeof u.thoughtsTokenCount === 'number' && Number.isFinite(u.thoughtsTokenCount)
+      ? u.thoughtsTokenCount
+      : 0;
+  const totalTokenCount =
+    typeof u.totalTokenCount === 'number' && Number.isFinite(u.totalTokenCount)
+      ? u.totalTokenCount
+      : promptTokenCount + candidatesTokenCount + thoughtsTokenCount;
+  if (totalTokenCount === 0 && promptTokenCount === 0 && candidatesTokenCount === 0) {
+    return undefined;
+  }
+  return {
+    promptTokenCount,
+    candidatesTokenCount,
+    thoughtsTokenCount,
+    totalTokenCount,
+    promptTokens: promptTokenCount,
+    outputTokens: candidatesTokenCount,
+  };
 }
 
 function classifyUpstreamError(message: string): { status: number; code: string } {
@@ -281,7 +486,11 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
 async function callGeminiWithRetry(
   ai: GoogleGenAI,
   model: string,
-  contents: Content[] | string
+  contents: Content[] | string,
+  options: {
+    systemInstruction?: string;
+    forceFinalText?: boolean;
+  } = {}
 ) {
   const candidates =
     model === FALLBACK_RESILIENT_MODEL ? [model] : [model, FALLBACK_RESILIENT_MODEL];
@@ -295,8 +504,17 @@ async function callGeminiWithRetry(
         model: activeModel,
         contents,
         config: {
-          systemInstruction: SOCRATIC_SYSTEM_INSTRUCTION,
+          systemInstruction: options.systemInstruction ?? SOCRATIC_SYSTEM_INSTRUCTION,
           tools: [{ functionDeclarations: TUTOR_CHART_TOOLS }],
+          ...(options.forceFinalText
+            ? {
+                toolConfig: {
+                  functionCallingConfig: {
+                    mode: FunctionCallingConfigMode.NONE,
+                  },
+                },
+              }
+            : {}),
         },
       });
       const response = hasFallback
@@ -503,6 +721,101 @@ async function startServer() {
     }
   });
 
+  // Budget-Capped Live Crypto RSS Catalyst Feed (3 hardcoded feeds, 4500ms timeout each, 10-min SWR cache)
+  let rssRawCache: {
+    fetchedAt: number;
+    items: RawRssCatalystItem[];
+  } | null = null;
+  let rssRefreshInFlight: Promise<RawRssCatalystItem[]> | null = null;
+
+  const fetchAllRssFeeds = async (): Promise<RawRssCatalystItem[]> => {
+    const settled = await Promise.allSettled(
+      CRYPTO_RSS_FEEDS.map(async (feed) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4500);
+        try {
+          const r = await fetch(feed.url, {
+            method: 'GET',
+            signal: controller.signal,
+            headers: {
+              Accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1',
+              'User-Agent': 'LiquidityRadarBot/1.0',
+            },
+          });
+          if (!r.ok) return [] as RawRssCatalystItem[];
+          const xml = await r.text();
+          return parseRssXml(xml, feed.source);
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+
+    const combined: RawRssCatalystItem[] = [];
+    for (const outcome of settled) {
+      if (outcome.status === 'fulfilled' && Array.isArray(outcome.value)) {
+        combined.push(...outcome.value);
+      }
+    }
+    return combined;
+  };
+
+  const triggerRssRefresh = (): Promise<RawRssCatalystItem[]> => {
+    if (!rssRefreshInFlight) {
+      rssRefreshInFlight = fetchAllRssFeeds()
+        .then((items) => {
+          if (items.length > 0 || !rssRawCache) {
+            rssRawCache = { fetchedAt: Date.now(), items };
+          }
+          return rssRawCache ? rssRawCache.items : items;
+        })
+        .catch(() => (rssRawCache ? rssRawCache.items : []))
+        .finally(() => {
+          rssRefreshInFlight = null;
+        });
+    }
+    return rssRefreshInFlight;
+  };
+
+  app.get('/api/news', async (req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=120');
+
+    const symbol = sanitizeNewsSymbol(req.query.symbol);
+    const now = Date.now();
+
+    if (rssRawCache && now - rssRawCache.fetchedAt < NEWS_CACHE_TTL_MS) {
+      const items = scoreAndFilterCatalysts(rssRawCache.items, symbol, now, 8);
+      res.status(200).json({
+        items,
+        updatedAt: new Date(rssRawCache.fetchedAt).toISOString(),
+        cached: true,
+      });
+      return;
+    }
+
+    // Stale-While-Revalidate: serve cached items immediately while refreshing in background
+    if (rssRawCache && rssRawCache.items.length > 0) {
+      void triggerRssRefresh();
+      const items = scoreAndFilterCatalysts(rssRawCache.items, symbol, now, 8);
+      res.status(200).json({
+        items,
+        updatedAt: new Date(rssRawCache.fetchedAt).toISOString(),
+        cached: true,
+      });
+      return;
+    }
+
+    const rawItems = await triggerRssRefresh();
+    const updatedMs = rssRawCache?.fetchedAt ?? Date.now();
+    const items = scoreAndFilterCatalysts(rawItems, symbol, Date.now(), 8);
+    res.status(200).json({
+      items,
+      updatedAt: new Date(updatedMs).toISOString(),
+      cached: false,
+    });
+  });
+
   app.get('/api/tutor/status', (_req, res) => {
     const configured = Boolean(getServerGeminiApiKey());
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -531,18 +844,28 @@ async function startServer() {
       prompt?: unknown;
       model?: unknown;
       telemetry?: unknown;
+      tradeMemory?: unknown;
       history?: unknown;
+      contents?: unknown;
+      step?: unknown;
+      forceFinalText?: unknown;
       modelParts?: unknown;
       functionResponses?: unknown;
     };
 
+    const hasStatelessContents = Array.isArray(body.contents) && body.contents.length > 0;
+    const forceFinalText = body.forceFinalText === true;
+    const stepNum =
+      typeof body.step === 'number' && Number.isFinite(body.step)
+        ? Math.max(0, Math.min(8, Math.floor(body.step)))
+        : 0;
     const mode: 'chat' | 'tool_result' =
       body.mode === 'tool_result' ? 'tool_result' : 'chat';
 
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-    if (!prompt) {
+    if (!hasStatelessContents && !prompt) {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.status(400).json({ error: 'Prompt is required.', code: 'INVALID_REQUEST' });
+      res.status(400).json({ error: 'Prompt or contents array is required.', code: 'INVALID_REQUEST' });
       return;
     }
     if (prompt.length > MAX_PROMPT_CHARS) {
@@ -572,14 +895,92 @@ async function startServer() {
       ? DEFAULT_TUTOR_MODEL
       : rawModel;
 
-    const fullPrompt = buildDeskPromptText({
-      prompt,
-      telemetry: body.telemetry,
-      history: body.history,
-    });
-
     try {
       const ai = createGeminiClient(apiKey);
+
+      // Stateless multi-step agent protocol (Gemini 3.x / 4 wire-faithful rawModelContent & thoughtSignature preservation)
+      if (hasStatelessContents) {
+        const wireContents = body.contents as Content[];
+        const systemInstruction = buildSystemInstructionWithContext({
+          telemetry: body.telemetry,
+          tradeMemory: body.tradeMemory,
+          step: stepNum,
+        });
+
+        const { response, usedModel } = await callGeminiWithRetry(ai, requestedModel, wireContents, {
+          systemInstruction,
+          forceFinalText,
+        });
+        const usageMetadata = extractUsageSummary(response);
+        const firstCandidate = response.candidates?.[0];
+        const finishReason =
+          typeof firstCandidate?.finishReason === 'string' ? firstCandidate.finishReason : null;
+        const functionCalls = response.functionCalls;
+        const fallbackUsed = usedModel !== requestedModel;
+
+        if (!forceFinalText && Array.isArray(functionCalls) && functionCalls.length > 0) {
+          // Preserve EXACT untouched raw candidate.content (thought parts, thoughtSignature, functionCall.id)
+          const rawModelContent = firstCandidate?.content ?? { role: 'model', parts: [] };
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(200).json({
+            type: 'tool_calls',
+            functionCalls: functionCalls.map((fc) => ({
+              ...(typeof fc.id === 'string' && fc.id ? { id: fc.id } : {}),
+              name: fc.name ?? '',
+              args: (fc.args ?? {}) as Record<string, unknown>,
+            })),
+            rawModelContent,
+            modelParts: Array.isArray(rawModelContent.parts) ? rawModelContent.parts : [],
+            usageMetadata,
+            finishReason,
+            step: stepNum,
+            requestedModel,
+            model: usedModel,
+            fallbackUsed,
+            engine: 'GEMINI',
+          });
+          return;
+        }
+
+        const { text: reply, finishReason: textFinishReason } = extractGeminiResponseText(response);
+        if (!reply) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(502).json({
+            error: textFinishReason
+              ? `Gemini returned no visible reply (finishReason: ${textFinishReason}). Retry or run the Offline Quant Audit below.`
+              : 'Gemini returned an empty response. Try again or run the Offline Quant Audit below.',
+            code: 'EMPTY_RESPONSE',
+            finishReason: textFinishReason,
+          });
+          return;
+        }
+
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).json({
+          type: 'text',
+          text: reply,
+          reply,
+          finishReason: textFinishReason,
+          usageMetadata,
+          step: stepNum,
+          requestedModel,
+          model: usedModel,
+          fallbackUsed,
+          engine: 'GEMINI',
+        });
+        return;
+      }
+
+      // Legacy 2-phase fallback (mode === 'chat' | 'tool_result')
+      const fullPrompt = buildDeskPromptText({
+        prompt,
+        telemetry: body.telemetry,
+        tradeMemory: body.tradeMemory,
+        history: body.history,
+      });
 
       if (mode === 'tool_result') {
         const rawModelParts = Array.isArray(body.modelParts) ? (body.modelParts as Part[]) : [];
@@ -619,7 +1020,10 @@ async function startServer() {
           { role: 'user', parts: responseParts },
         ];
 
-        const { response, usedModel } = await callGeminiWithRetry(ai, requestedModel, contents);
+        const { response, usedModel } = await callGeminiWithRetry(ai, requestedModel, contents, {
+          forceFinalText,
+        });
+        const usageMetadata = extractUsageSummary(response);
         const { text: reply, finishReason } = extractGeminiResponseText(response);
 
         if (!reply) {
@@ -642,46 +1046,61 @@ async function startServer() {
           text: reply,
           reply,
           finishReason,
+          usageMetadata,
+          requestedModel,
           model: usedModel,
+          fallbackUsed: usedModel !== requestedModel,
           engine: 'GEMINI',
         });
         return;
       }
 
-      // Phase 1: chat mode (may return either tool_calls or final text)
-      const { response, usedModel } = await callGeminiWithRetry(ai, requestedModel, [
-        { role: 'user', parts: [{ text: fullPrompt }] },
-      ]);
+      const { response, usedModel } = await callGeminiWithRetry(
+        ai,
+        requestedModel,
+        [{ role: 'user', parts: [{ text: fullPrompt }] }],
+        { forceFinalText }
+      );
+      const usageMetadata = extractUsageSummary(response);
+      const firstCandidate = response.candidates?.[0];
+      const finishReason =
+        typeof firstCandidate?.finishReason === 'string' ? firstCandidate.finishReason : null;
+      const fallbackUsed = usedModel !== requestedModel;
 
       const functionCalls = response.functionCalls;
-      if (Array.isArray(functionCalls) && functionCalls.length > 0) {
-        const modelParts = response.candidates?.[0]?.content?.parts ?? [];
+      if (!forceFinalText && Array.isArray(functionCalls) && functionCalls.length > 0) {
+        const rawModelContent = firstCandidate?.content ?? { role: 'model', parts: [] };
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
         res.status(200).json({
           type: 'tool_calls',
           functionCalls: functionCalls.map((fc) => ({
-            id: fc.id,
+            ...(typeof fc.id === 'string' && fc.id ? { id: fc.id } : {}),
             name: fc.name ?? '',
             args: (fc.args ?? {}) as Record<string, unknown>,
           })),
-          modelParts,
+          rawModelContent,
+          modelParts: Array.isArray(rawModelContent.parts) ? rawModelContent.parts : [],
+          usageMetadata,
+          finishReason,
+          requestedModel,
           model: usedModel,
+          fallbackUsed,
           engine: 'GEMINI',
         });
         return;
       }
 
-      const { text: reply, finishReason } = extractGeminiResponseText(response);
+      const { text: reply, finishReason: textFinishReason } = extractGeminiResponseText(response);
       if (!reply) {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
         res.status(502).json({
-          error: finishReason
-            ? `Gemini returned no visible reply (finishReason: ${finishReason}). Retry or run the Offline Quant Audit below.`
+          error: textFinishReason
+            ? `Gemini returned no visible reply (finishReason: ${textFinishReason}). Retry or run the Offline Quant Audit below.`
             : 'Gemini returned an empty response. Try again or run the Offline Quant Audit below.',
           code: 'EMPTY_RESPONSE',
-          finishReason,
+          finishReason: textFinishReason,
         });
         return;
       }
@@ -692,8 +1111,11 @@ async function startServer() {
         type: 'text',
         text: reply,
         reply,
-        finishReason,
+        finishReason: textFinishReason,
+        usageMetadata,
+        requestedModel,
         model: usedModel,
+        fallbackUsed,
         engine: 'GEMINI',
       });
     } catch (err: unknown) {

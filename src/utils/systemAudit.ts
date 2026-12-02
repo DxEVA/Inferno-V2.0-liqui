@@ -29,10 +29,26 @@ import type { Candle, OrderBookSnapshot, VolumeProfileResult } from '../quant/ty
 import type { CryptoSectorFlowSnapshot } from '../services/cryptoSectorFlow';
 import type { FinnhubStatusSnapshot } from '../services/finnhubStream';
 import {
+  computeExpectedMove,
+  type DailyOhlcBar,
+} from '../quant/expectedMove';
+import {
+  computeOpenCampaigns,
   createInitialPaperJournalState,
   executeFifoPaperOrder,
+  type ClosedFifoTrade,
   type GateAuditSnapshot,
 } from '../services/paperJournal';
+import {
+  MAX_STEPS,
+  requestGeminiTutorReply,
+  type TutorTelemetryContext,
+} from '../services/socraticTutorService';
+import {
+  createEmptyTradeMemoryState,
+  queryTradeMemory,
+  type TradeConditionSnapshot,
+} from '../services/tradeMemory';
 import type {
   OfficialMacroSnapshot,
   Tier1LiveSnapshot,
@@ -146,6 +162,18 @@ export interface SuiteDReport {
   };
 }
 
+export interface SuiteEReport {
+  status: AuditStatus;
+  sandboxMutatedLocalStorage: boolean;
+  checks: AuditCheckResult[];
+}
+
+export interface SuiteFReport {
+  status: AuditStatus;
+  sandboxMutatedLocalStorage: boolean;
+  checks: AuditCheckResult[];
+}
+
 export interface SystemAuditReport {
   status: AuditStatus;
   timestamp: string;
@@ -156,6 +184,8 @@ export interface SystemAuditReport {
     suiteB_fifoJournal: SuiteBReport;
     suiteC_liveFeeds: SuiteCReport;
     suiteD_geometryAndLayout: SuiteDReport;
+    suiteE_memoryAndAgent: SuiteEReport;
+    suiteF_attributionEmCatalysts: SuiteFReport;
   };
 }
 
@@ -1147,8 +1177,602 @@ export function runSuiteDChartGeometryAndLayout(
   };
 }
 
+function buildMinimalSandboxTelemetry(): TutorTelemetryContext {
+  return {
+    activeLens: 'inferno-desk',
+    executionDeskStatus: 'SYNCED',
+    synced: true,
+    candleCount: 1000,
+    macroRegime: 'Stage 2 · Liquidity Expansion',
+    tier1ZScores: [],
+    tier2ZScores: [],
+    symbol: 'BTCUSDT',
+    interval: '15m',
+    htfInterval: '1h',
+    direction: 'LONG',
+    livePrice: 68000,
+    hurstAsset: 0.64,
+    hurstRegime: 'PERSISTENT_TREND',
+    hurstRatio: 0.59,
+    volatilityZScore: 1.1,
+    absorptionIndex: 2.3,
+    cvdScore: 76,
+    nearestObDistPct: 0.25,
+    nearestGannLevel: 'Sq9 +90° at $68,200 (0.29%)',
+    vpPosition: { vah: 69000, poc: 67800, val: 66500 },
+    vpDistancesPct: { pocPct: -0.29, vahPct: 1.47, valPct: -2.21 },
+    spreadBps: 0.15,
+    fundingRatePct: -0.01,
+    cvd1sUsd: 4200,
+    verdict: 'EXECUTE',
+    craneState: 'STRIKE',
+    craneScore: 84,
+    craneVetoReason: null,
+    vetoedByGate: null,
+    rrRatio: 3.4,
+    stopLoss: 67200,
+    targetPrice: 70720,
+    riskDirection: 'LONG',
+    gates: [],
+    recentFills: [],
+  };
+}
+
+function makeMockJsonResponse(payload: unknown): Response {
+  const raw = JSON.stringify(payload);
+  return {
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    text: async () => raw,
+    json: async () => payload,
+  } as unknown as Response;
+}
+
 /**
- * Orchestrates all 4 non-destructive system diagnostic suites and returns a structured JSON report.
+ * Suite E — Golden-Set Memory & Agent Guardrails (100% in-memory, zero localStorage mutation, zero network).
+ * Verifies:
+ * 1. memoryRanking (5 synthetic trades -> closest Hurst + F&G ranks #1, exact nearest20Stats.winRatePct)
+ * 2. loopGuardDuplicate (duplicate { name, args } intercepted and flagged LOOP_GUARD_SKIPPED without re-execution)
+ * 3. stepCapAndSignatureIntegrity (MAX_STEPS === 4 + forceFinalText: true + rawModelContent thoughtSignature & id preserved intact)
+ */
+export async function runSuiteEMemoryAndAgentGuardrails(): Promise<SuiteEReport> {
+  const checks: AuditCheckResult[] = [];
+
+  // 1. memoryRanking
+  const makeSyntheticTrade = (
+    id: string,
+    cond: TradeConditionSnapshot,
+    netPnlUsd: number,
+    netR: number,
+    closedAt: number
+  ): ClosedFifoTrade => ({
+    id,
+    lotId: `LOT-${id}`,
+    symbol: 'BTCUSDT',
+    side: cond.direction,
+    qty: 1,
+    entryPrice: 68000,
+    exitPrice: netPnlUsd >= 0 ? 69000 : 67500,
+    openedAt: closedAt - 3_600_000,
+    closedAt,
+    grossPnlUsd: netPnlUsd + 10,
+    feeUsd: 7,
+    slippageUsd: 3,
+    netPnlUsd,
+    initialStopLoss: cond.direction === 'LONG' ? 67500 : 68500,
+    grossR: Number((netR + 0.05).toFixed(2)),
+    netR,
+    executionClass: cond.wasOverride ? 'DISCRETIONARY_OVERRIDE' : 'DISCIPLINED',
+    entryOrderType: 'MARKET_TAKER',
+    exitOrderType: 'MARKET_TAKER',
+    auditSnapshot: {
+      capturedAt: closedAt - 3_600_000,
+      symbol: 'BTCUSDT',
+      interval: '15m',
+      direction: cond.direction,
+      macroRegimeLabel: `Stage ${cond.gate0Stage}`,
+      assetZScore: 1.0,
+      hurstAsset: cond.hurst,
+      hurstRegime: cond.hurst > 0.55 ? 'PERSISTENT_TREND' : 'MEAN_REVERTING',
+      nearestObDistPct: 0.3,
+      vpPoc: 67800,
+      vpVah: 69000,
+      vpVal: 66500,
+      gannConfluence: null,
+      fundingRate: 0.0001,
+      cvd1sUsd: 1000,
+      rrRatio: 3.1,
+      verdict: cond.wasOverride ? 'VETOED' : 'EXECUTE',
+      vetoedByGate: cond.wasOverride ? 1 : null,
+      gates: [],
+    },
+    conditionSnapshot: cond,
+  });
+
+  const baseCond: TradeConditionSnapshot = {
+    hurst: 0.64,
+    gannDistancePct: 0.4,
+    fundingRateZScore: -1.1,
+    fearGreed: 32,
+    gate0Stage: 2,
+    craneState: 'STRIKE',
+    direction: 'LONG',
+    wasOverride: false,
+    sector: 'Layer 1',
+    interval: '15m',
+  };
+
+  const syntheticTrades: ClosedFifoTrade[] = [
+    makeSyntheticTrade(
+      'SIM-FAR-SHORT',
+      { ...baseCond, hurst: 0.28, fearGreed: 88, direction: 'SHORT', craneState: 'DORMANT', wasOverride: true, gate0Stage: 4 },
+      -220,
+      -1.0,
+      1_700_000_100_000
+    ),
+    makeSyntheticTrade(
+      'SIM-MID-1',
+      { ...baseCond, hurst: 0.52, fearGreed: 55, gannDistancePct: 1.4 },
+      310,
+      1.4,
+      1_700_000_200_000
+    ),
+    makeSyntheticTrade(
+      'SIM-CLOSEST',
+      { ...baseCond, hurst: 0.645, fearGreed: 33, gannDistancePct: 0.42 },
+      480,
+      2.1,
+      1_700_000_300_000
+    ),
+    makeSyntheticTrade(
+      'SIM-MID-2',
+      { ...baseCond, hurst: 0.72, fearGreed: 44, fundingRateZScore: 0.5 },
+      240,
+      1.1,
+      1_700_000_400_000
+    ),
+    makeSyntheticTrade(
+      'SIM-OVR-LOSS',
+      { ...baseCond, hurst: 0.48, fearGreed: 72, wasOverride: true, craneState: 'DORMANT' },
+      -180,
+      -0.8,
+      1_700_000_500_000
+    ),
+  ];
+
+  const memCtx = queryTradeMemory(baseCond, syntheticTrades, createEmptyTradeMemoryState());
+  const top1Id = memCtx.nearest3[0]?.id ?? null;
+  const memOk =
+    top1Id === 'SIM-CLOSEST' &&
+    memCtx.nearest3.length === 3 &&
+    memCtx.nearest20Stats.sampleSize === 5 &&
+    Math.abs(memCtx.nearest20Stats.winRatePct - 60) < 1e-6 &&
+    Number.isFinite(memCtx.nearest20Stats.avgNetR) &&
+    memCtx.nearest3.every((m) => Number.isFinite(m.similarityPct));
+
+  checks.push({
+    name: 'memoryRanking',
+    passed: memOk,
+    details: {
+      top1Id,
+      expectedTop1Id: 'SIM-CLOSEST',
+      top1SimilarityPct: memCtx.nearest3[0]?.similarityPct ?? null,
+      winRatePct: memCtx.nearest20Stats.winRatePct,
+      expectedWinRatePct: 60,
+      avgNetR: memCtx.nearest20Stats.avgNetR,
+    },
+  });
+
+  // 2. loopGuardDuplicate
+  const sandboxTelemetry = buildMinimalSandboxTelemetry();
+  let dupExecCount = 0;
+  const dupBodies: Array<Record<string, unknown>> = [];
+  let dupCallIdx = 0;
+
+  const dupTransport = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    dupBodies.push(body);
+    const idx = dupCallIdx++;
+    if (idx === 0) {
+      return makeMockJsonResponse({
+        type: 'tool_calls',
+        model: 'gemini-4-hydrogen',
+        functionCalls: [{ id: 'dup-1', name: 'mark_volume_profile', args: { scope: '1000B' } }],
+        rawModelContent: {
+          role: 'model',
+          parts: [{ functionCall: { id: 'dup-1', name: 'mark_volume_profile', args: { scope: '1000B' } } }],
+        },
+        modelParts: [{ functionCall: { id: 'dup-1', name: 'mark_volume_profile', args: { scope: '1000B' } } }],
+      });
+    }
+    if (idx === 1) {
+      return makeMockJsonResponse({
+        type: 'tool_calls',
+        model: 'gemini-4-hydrogen',
+        functionCalls: [{ id: 'dup-2', name: 'mark_volume_profile', args: { scope: '1000B' } }],
+        rawModelContent: {
+          role: 'model',
+          parts: [{ functionCall: { id: 'dup-2', name: 'mark_volume_profile', args: { scope: '1000B' } } }],
+        },
+        modelParts: [{ functionCall: { id: 'dup-2', name: 'mark_volume_profile', args: { scope: '1000B' } } }],
+      });
+    }
+    return makeMockJsonResponse({
+      type: 'text',
+      model: 'gemini-4-hydrogen',
+      reply: 'Hurst is 0.640 with state STRIKE pinned to POC. What invalidates your thesis?',
+    });
+  }) as unknown as typeof fetch;
+
+  const dupResult = await requestGeminiTutorReply({
+    prompt: 'Pin volume profile',
+    model: 'gemini-4-hydrogen',
+    telemetry: sandboxTelemetry,
+    history: [],
+    tradeMemory: memCtx,
+    transport: dupTransport,
+    onExecuteToolCalls: (calls) => {
+      dupExecCount += calls.length;
+      return {
+        functionResponses: calls.map((c) => ({
+          id: c.id,
+          name: c.name,
+          response: { ok: true, poc: 67800 },
+        })),
+        summaries: ['Pinned POC $67,800'],
+      };
+    },
+  });
+
+  const step2Contents = (dupBodies[2]?.contents as Array<{ parts?: Array<{ functionResponse?: { response?: { status?: string } } }> }>) ?? [];
+  const lastTurnFr = step2Contents[step2Contents.length - 1]?.parts?.[0]?.functionResponse?.response?.status;
+  const hasLoopGuardTrace = dupResult.trace.some(
+    (t) => t.kind === 'loop_guard' && t.status === 'SKIPPED'
+  );
+  const loopGuardOk =
+    dupExecCount === 1 &&
+    lastTurnFr === 'LOOP_GUARD_SKIPPED' &&
+    hasLoopGuardTrace;
+
+  checks.push({
+    name: 'loopGuardDuplicate',
+    passed: loopGuardOk,
+    details: {
+      toolExecutions: dupExecCount,
+      expectedToolExecutions: 1,
+      forwardedStatus: lastTurnFr ?? null,
+      loopGuardTraceLogged: hasLoopGuardTrace,
+    },
+  });
+
+  // 3. stepCapAndSignatureIntegrity
+  const capBodies: Array<Record<string, unknown>> = [];
+  let capExecCount = 0;
+
+  const capTransport = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    capBodies.push(body);
+    if (body.forceFinalText === true) {
+      return makeMockJsonResponse({
+        type: 'text',
+        model: 'gemini-4-hydrogen',
+        reply: 'Hurst is 0.640 and state is STRIKE after 4 bounded tool steps. What breaks your trade?',
+        usageMetadata: { promptTokens: 420, outputTokens: 38 },
+      });
+    }
+    const stepNum = typeof body.step === 'number' ? body.step : 0;
+    const fcId = `sig_call_${stepNum}`;
+    const fcArgs = { lookbackBars: 60 + stepNum * 30 };
+    return makeMockJsonResponse({
+      type: 'tool_calls',
+      model: 'gemini-4-hydrogen',
+      functionCalls: [{ id: fcId, name: 'mark_trendline', args: fcArgs }],
+      rawModelContent: {
+        role: 'model',
+        parts: [
+          { thought: true, text: `internal chain step ${stepNum}` },
+          {
+            functionCall: { id: fcId, name: 'mark_trendline', args: fcArgs },
+            thoughtSignature: `SIG_VERBATIM_${stepNum}`,
+          },
+        ],
+      },
+      modelParts: [{ functionCall: { id: fcId, name: 'mark_trendline', args: fcArgs } }],
+      usageMetadata: { promptTokens: 100, outputTokens: 25 },
+    });
+  }) as unknown as typeof fetch;
+
+  const capResult = await requestGeminiTutorReply({
+    prompt: 'Chain multi-step trendline tools',
+    model: 'gemini-4-hydrogen',
+    telemetry: sandboxTelemetry,
+    history: [],
+    tradeMemory: memCtx,
+    transport: capTransport,
+    onExecuteToolCalls: (calls) => {
+      capExecCount += calls.length;
+      return {
+        functionResponses: calls.map((c) => ({
+          id: c.id,
+          name: c.name,
+          response: { ok: true, step: capExecCount },
+        })),
+        summaries: [`Snapped trendline #${capExecCount}`],
+      };
+    },
+  });
+
+  const finalCapBody = capBodies[capBodies.length - 1];
+  const step1Contents = (capBodies[1]?.contents as Array<{ role?: string; parts?: Array<Record<string, unknown>> }>) ?? [];
+  const preservedModelTurn = step1Contents.find((c) => c.role === 'model');
+  const preservedThoughtPart = preservedModelTurn?.parts?.find((p) => p.thought === true);
+  const preservedFcPart = preservedModelTurn?.parts?.find(
+    (p) => p.thoughtSignature === 'SIG_VERBATIM_0'
+  ) as { thoughtSignature?: string; functionCall?: { id?: string } } | undefined;
+
+  const capAndSigOk =
+    MAX_STEPS === 4 &&
+    capExecCount === MAX_STEPS &&
+    capBodies.length === MAX_STEPS + 1 &&
+    finalCapBody?.forceFinalText === true &&
+    finalCapBody?.step === MAX_STEPS &&
+    Boolean(preservedThoughtPart) &&
+    preservedFcPart?.thoughtSignature === 'SIG_VERBATIM_0' &&
+    preservedFcPart?.functionCall?.id === 'sig_call_0' &&
+    capResult.claimAudit.verified === true;
+
+  checks.push({
+    name: 'stepCapAndSignatureIntegrity',
+    passed: capAndSigOk,
+    details: {
+      maxSteps: MAX_STEPS,
+      toolExecutions: capExecCount,
+      totalServerHops: capBodies.length,
+      finalForceFinalText: finalCapBody?.forceFinalText ?? null,
+      preservedThoughtPart: Boolean(preservedThoughtPart),
+      preservedThoughtSignature: preservedFcPart?.thoughtSignature ?? null,
+      preservedFunctionCallId: preservedFcPart?.functionCall?.id ?? null,
+      claimAuditVerified: capResult.claimAudit.verified,
+    },
+  });
+
+  return {
+    status: checks.every((c) => c.passed) ? 'PASS' : 'FAIL',
+    sandboxMutatedLocalStorage: false,
+    checks,
+  };
+}
+
+/**
+ * Suite F — Attribution, Dynamic Net Break-Even, Expected Move & Live Catalyst Checks.
+ * Pure in-memory FIFO & EM math (zero localStorage mutation) plus live /api/news probe.
+ */
+export async function runSuiteFAttributionEmCatalysts(
+  customFetch?: typeof fetch
+): Promise<SuiteFReport> {
+  const checks: AuditCheckResult[] = [];
+
+  // 1. dynamicNetBreakEven — Buy 2 @ 100 + Partial Sell 1 @ 110 (5 bps taker fee, zero spread)
+  const zeroSpreadBook = (mid: number): OrderBookSnapshot => ({
+    symbol: 'BTCUSDT',
+    updatedAt: 1_700_000_000_000,
+    bestBid: mid,
+    bestAsk: mid,
+    spreadUsd: 0,
+    spreadBps: 0,
+    bids: [{ price: mid, quantity: 10, notionalUsd: mid * 10 }],
+    asks: [{ price: mid, quantity: 10, notionalUsd: mid * 10 }],
+    totalBidNotionalUsd: mid * 10,
+    totalAskNotionalUsd: mid * 10,
+    imbalance: 0,
+    largestBidWall: { price: mid, quantity: 10, notionalUsd: mid * 10 },
+    largestAskWall: { price: mid, quantity: 10, notionalUsd: mid * 10 },
+  });
+
+  const dummyAudit: GateAuditSnapshot = {
+    capturedAt: 1_700_000_000_000,
+    symbol: 'BTCUSDT',
+    interval: '15m',
+    direction: 'LONG',
+    macroRegimeLabel: 'Sandbox Audit',
+    assetZScore: 1.0,
+    hurstAsset: 0.62,
+    hurstRegime: 'PERSISTENT_TREND',
+    nearestObDistPct: 0.2,
+    vpPoc: 105,
+    vpVah: 112,
+    vpVal: 98,
+    gannConfluence: null,
+    fundingRate: 0.0001,
+    cvd1sUsd: 5000,
+    rrRatio: 3.2,
+    verdict: 'EXECUTE',
+    vetoedByGate: null,
+    gates: [],
+  };
+
+  let state = createInitialPaperJournalState(100_000);
+  state = executeFifoPaperOrder(state, {
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    qty: 2,
+    orderType: 'MARKET_TAKER',
+    referencePrice: 100,
+    orderBook: zeroSpreadBook(100),
+    stopLoss: 94,
+    takeProfit: 118,
+    executionClass: 'DISCIPLINED',
+    auditSnapshot: dummyAudit,
+    timestamp: 1_700_000_001_000,
+  }).nextState;
+
+  state = executeFifoPaperOrder(state, {
+    symbol: 'BTCUSDT',
+    side: 'SHORT',
+    qty: 1,
+    orderType: 'MARKET_TAKER',
+    referencePrice: 110,
+    orderBook: zeroSpreadBook(110),
+    stopLoss: null,
+    takeProfit: null,
+    executionClass: 'DISCIPLINED',
+    auditSnapshot: dummyAudit,
+    timestamp: 1_700_000_002_000,
+  }).nextState;
+
+  const campaigns = computeOpenCampaigns(state, 0.0005);
+  const camp = campaigns[0] ?? null;
+  const beOk =
+    campaigns.length === 1 &&
+    camp !== null &&
+    Math.abs(camp.avgEntry - 100) < 1e-4 &&
+    camp.remainingQty === 1 &&
+    camp.partialCloseCount === 1 &&
+    camp.isMultiLeg === true &&
+    Number.isFinite(camp.netBreakEvenPrice) &&
+    camp.netBreakEvenPrice < 91 &&
+    camp.netBreakEvenPrice > 89;
+
+  checks.push({
+    name: 'dynamicNetBreakEven',
+    passed: beOk,
+    details: {
+      avgEntry: camp?.avgEntry ?? null,
+      expectedAvgEntry: 100,
+      netBreakEvenPrice: camp?.netBreakEvenPrice ?? null,
+      realizedCampaignPnlUsd: camp?.realizedCampaignPnlUsd ?? null,
+      remainingQty: camp?.remainingQty ?? null,
+      partialCloseCount: camp?.partialCloseCount ?? 0,
+      isMultiLeg: camp?.isMultiLeg ?? false,
+    },
+  });
+
+  // 2. expectedMoveEnvelope — 60 deterministic daily candles, verify finite 1D/1W EM & sqrt(7) scaling
+  const dailyBars: DailyOhlcBar[] = [];
+  let px = 65_000;
+  for (let i = 0; i < 60; i++) {
+    const ret = (i % 2 === 0 ? 1 : -1) * (0.018 + (i % 5) * 0.003);
+    const open = px;
+    const close = Number((open * Math.exp(ret)).toFixed(2));
+    const high = Number((Math.max(open, close) * 1.012).toFixed(2));
+    const low = Number((Math.min(open, close) * 0.988).toFixed(2));
+    const openTime = 1_700_000_000_000 + i * 86_400_000;
+    dailyBars.push({
+      openTime,
+      closeTime: openTime + 86_399_999,
+      open,
+      high,
+      low,
+      close,
+    });
+    px = close;
+  }
+  const em = computeExpectedMove(dailyBars, px, {
+    symbol: 'BTCUSDT',
+    tp1Poc: px * 1.08,
+  });
+  const expected1wFrom1d = em ? em.em1dPct * Math.sqrt(7) : 0;
+  const emOk =
+    em !== null &&
+    Number.isFinite(em.em1dPct) &&
+    Number.isFinite(em.em1wPct) &&
+    em.em1dPct > 0 &&
+    em.em1wPct > em.em1dPct &&
+    Math.abs(em.em1wPct - expected1wFrom1d) < 0.05 &&
+    em.upper1d > em.anchorPrice &&
+    em.lower1d < em.anchorPrice &&
+    em.upper1w > em.upper1d &&
+    em.lower1w < em.lower1d;
+
+  checks.push({
+    name: 'expectedMoveEnvelope',
+    passed: emOk,
+    details: {
+      em1dPct: em?.em1dPct ?? null,
+      em1wPct: em?.em1wPct ?? null,
+      expected1wFrom1d: Number(expected1wFrom1d.toFixed(2)),
+      sigmaCCPct: em ? Number((em.sigmaCC * 100).toFixed(2)) : null,
+      sigmaParkinsonPct: em ? Number((em.sigmaParkinson * 100).toFixed(2)) : null,
+      tp1Outside1dEm: em?.tp1Outside1dEm ?? false,
+      tp1EmMultiple: em?.tp1EmMultiple ?? null,
+    },
+  });
+
+  // 3. liveCatalystNewsApi — probe GET /api/news?symbol=BTCUSDT
+  const fetchFn = customFetch ?? (typeof fetch !== 'undefined' ? fetch : null);
+  let newsPassed = false;
+  let newsDetails: Record<string, unknown> = {
+    httpStatus: null,
+    headlineCount: 0,
+    cached: false,
+  };
+
+  if (fetchFn && (typeof window !== 'undefined' || Boolean(customFetch))) {
+    try {
+      const res = await fetchFn('/api/news?symbol=BTCUSDT', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const body = (await res.json()) as {
+          items?: unknown[];
+          cached?: boolean;
+          degraded?: boolean;
+        };
+        const count = Array.isArray(body?.items) ? body.items.length : 0;
+        newsPassed = Array.isArray(body?.items);
+        newsDetails = {
+          httpStatus: res.status,
+          headlineCount: count,
+          cached: Boolean(body?.cached),
+          degraded: Boolean(body?.degraded),
+        };
+      } else {
+        newsDetails = {
+          httpStatus: res.status,
+          headlineCount: 0,
+          cached: false,
+          error: `HTTP ${res.status}`,
+        };
+      }
+    } catch (err: unknown) {
+      newsDetails = {
+        httpStatus: null,
+        headlineCount: 0,
+        cached: false,
+        error: err instanceof Error ? err.message : 'Fetch failed',
+      };
+    }
+  } else {
+    newsPassed = true;
+    newsDetails = {
+      httpStatus: null,
+      headlineCount: 0,
+      cached: false,
+      skippedInNodeSandbox: true,
+    };
+  }
+
+  checks.push({
+    name: 'liveCatalystNewsApi',
+    passed: newsPassed,
+    details: newsDetails,
+  });
+
+  const mathOk = beOk && emOk;
+  const status: AuditStatus = mathOk && newsPassed ? 'PASS' : mathOk ? 'WARN' : 'FAIL';
+
+  return {
+    status,
+    sandboxMutatedLocalStorage: false,
+    checks,
+  };
+}
+
+/**
+ * Orchestrates all 6 non-destructive system diagnostic suites and returns a structured JSON report.
  */
 export async function runFullSystemAudit(
   ctx: SystemAuditRuntimeContext
@@ -1162,9 +1786,18 @@ export async function runFullSystemAudit(
     ctx.infernoCandles,
     ctx.infernoVolumeProfile
   );
+  const suiteE = await runSuiteEMemoryAndAgentGuardrails();
+  const suiteF = await runSuiteFAttributionEmCatalysts();
 
   const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const statuses: AuditStatus[] = [suiteA.status, suiteB.status, suiteC.status, suiteD.status];
+  const statuses: AuditStatus[] = [
+    suiteA.status,
+    suiteB.status,
+    suiteC.status,
+    suiteD.status,
+    suiteE.status,
+    suiteF.status,
+  ];
   const overallStatus: AuditStatus = statuses.includes('FAIL')
     ? 'FAIL'
     : statuses.includes('WARN')
@@ -1181,6 +1814,8 @@ export async function runFullSystemAudit(
       suiteB_fifoJournal: suiteB,
       suiteC_liveFeeds: suiteC,
       suiteD_geometryAndLayout: suiteD,
+      suiteE_memoryAndAgent: suiteE,
+      suiteF_attributionEmCatalysts: suiteF,
     },
   };
 }

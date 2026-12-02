@@ -12,10 +12,34 @@ import type {
 } from '../quant/types';
 
 import { computeRMultiple } from '../quant/backtestEngine';
+import { getSectorForSymbol } from './cryptoSectorFlow';
+import {
+  normalizeConditionSnapshot,
+  type TradeConditionSnapshot,
+} from './tradeMemory';
 
 export type PaperOrderType = 'LIMIT_MAKER' | 'MARKET_TAKER' | 'STOP_LIMIT';
 export type TrailingStopMode = 'OFF' | 'PCT' | 'VOL_2N';
 export type ExecutionClass = 'DISCIPLINED' | 'DISCRETIONARY_OVERRIDE';
+export type TradePlaybook =
+  | 'Crane Strike'
+  | 'Turtle Sys 2'
+  | 'Rebalance'
+  | 'Discretionary Override';
+
+export function resolveTradeSector(symbol: string): string {
+  return getSectorForSymbol(symbol)?.name ?? 'Other';
+}
+
+export function resolveTradePlaybook(
+  executionClass: ExecutionClass,
+  explicitPlaybook?: TradePlaybook
+): TradePlaybook {
+  if (executionClass === 'DISCRETIONARY_OVERRIDE') {
+    return 'Discretionary Override';
+  }
+  return explicitPlaybook ?? 'Crane Strike';
+}
 
 export interface GateAuditItem {
   gate: number;
@@ -48,6 +72,7 @@ export interface GateAuditSnapshot {
 
 export interface PaperLot {
   id: string;
+  campaignId?: string;
   symbol: InfernoSymbol;
   side: TradeDirection;
   initialQty: number;
@@ -61,7 +86,10 @@ export interface PaperLot {
   entryFeeUsd: number;
   entrySlippageUsd: number;
   executionClass: ExecutionClass;
+  sector?: string;
+  playbook?: TradePlaybook;
   auditSnapshot: GateAuditSnapshot;
+  conditionSnapshot?: TradeConditionSnapshot;
   trailingMode?: TrailingStopMode;
   trailingPct?: number;
   trailingAnchorPrice?: number;
@@ -79,13 +107,17 @@ export interface PendingStopLimitOrder {
   stopLoss: number | null;
   takeProfit: number | null;
   executionClass: ExecutionClass;
+  sector?: string;
+  playbook?: TradePlaybook;
   auditSnapshot: GateAuditSnapshot;
+  conditionSnapshot?: TradeConditionSnapshot;
   createdAt: number;
 }
 
 export interface ClosedFifoTrade {
   id: string;
   lotId: string;
+  campaignId?: string;
   symbol: InfernoSymbol;
   side: TradeDirection;
   qty: number;
@@ -104,11 +136,15 @@ export interface ClosedFifoTrade {
   entryOrderType: PaperOrderType;
   exitOrderType: PaperOrderType;
   executionClass: ExecutionClass;
+  sector?: string;
+  playbook?: TradePlaybook;
   auditSnapshot: GateAuditSnapshot;
+  conditionSnapshot?: TradeConditionSnapshot;
 }
 
 export interface PaperFillRecord {
   id: string;
+  campaignId?: string;
   timestamp: number;
   symbol: InfernoSymbol;
   side: TradeDirection;
@@ -121,6 +157,8 @@ export interface PaperFillRecord {
   slippageUsd: number;
   realizedPnlUsd: number;
   executionClass: ExecutionClass;
+  sector?: string;
+  playbook?: TradePlaybook;
   auditSnapshot: GateAuditSnapshot;
 }
 
@@ -164,7 +202,9 @@ export interface SubmitPaperOrderInput {
   stopLoss: number | null;
   takeProfit: number | null;
   executionClass: ExecutionClass;
+  playbook?: TradePlaybook;
   auditSnapshot: GateAuditSnapshot;
+  conditionSnapshot?: Partial<TradeConditionSnapshot>;
   timestamp?: number;
 }
 
@@ -261,10 +301,54 @@ export function loadPaperJournalState(): PaperJournalState {
       totalSlippagePaidUsd: Number.isFinite(parsed.totalSlippagePaidUsd)
         ? parsed.totalSlippagePaidUsd!
         : 0,
-      openLots: Array.isArray(parsed.openLots) ? parsed.openLots : [],
-      pendingOrders: Array.isArray(parsed.pendingOrders) ? parsed.pendingOrders : [],
-      closedTrades: Array.isArray(parsed.closedTrades) ? parsed.closedTrades : [],
-      fills: Array.isArray(parsed.fills) ? parsed.fills : [],
+      openLots: Array.isArray(parsed.openLots)
+        ? parsed.openLots.map((lot) => ({
+            ...lot,
+            campaignId: lot.campaignId || `CMP-LEGACY-${lot.symbol}-${lot.side}`,
+            sector: lot.sector || resolveTradeSector(lot.symbol),
+            playbook: lot.playbook || resolveTradePlaybook(lot.executionClass),
+            conditionSnapshot: normalizeConditionSnapshot(lot.conditionSnapshot, {
+              symbol: lot.symbol,
+              direction: lot.side,
+              wasOverride: lot.executionClass === 'DISCRETIONARY_OVERRIDE',
+              auditSnapshot: lot.auditSnapshot,
+            }),
+          }))
+        : [],
+      pendingOrders: Array.isArray(parsed.pendingOrders)
+        ? parsed.pendingOrders.map((ord) => ({
+            ...ord,
+            sector: ord.sector || resolveTradeSector(ord.symbol),
+            playbook: ord.playbook || resolveTradePlaybook(ord.executionClass),
+            conditionSnapshot: normalizeConditionSnapshot(ord.conditionSnapshot, {
+              symbol: ord.symbol,
+              direction: ord.side,
+              wasOverride: ord.executionClass === 'DISCRETIONARY_OVERRIDE',
+              auditSnapshot: ord.auditSnapshot,
+            }),
+          }))
+        : [],
+      closedTrades: Array.isArray(parsed.closedTrades)
+        ? parsed.closedTrades.map((tr) => ({
+            ...tr,
+            campaignId: tr.campaignId || `CMP-TRD-${tr.lotId || tr.id}`,
+            sector: tr.sector || resolveTradeSector(tr.symbol),
+            playbook: tr.playbook || resolveTradePlaybook(tr.executionClass),
+            conditionSnapshot: normalizeConditionSnapshot(tr.conditionSnapshot, {
+              symbol: tr.symbol,
+              direction: tr.side,
+              wasOverride: tr.executionClass === 'DISCRETIONARY_OVERRIDE',
+              auditSnapshot: tr.auditSnapshot,
+            }),
+          }))
+        : [],
+      fills: Array.isArray(parsed.fills)
+        ? parsed.fills.map((f) => ({
+            ...f,
+            sector: f.sector || resolveTradeSector(f.symbol),
+            playbook: f.playbook || resolveTradePlaybook(f.executionClass),
+          }))
+        : [],
     };
   } catch {
     return createInitialPaperJournalState();
@@ -471,10 +555,14 @@ export function executeFifoPaperOrder(
 
   const otherLots = prevState.openLots.filter((l) => l.symbol !== input.symbol);
 
+  const inputSector = resolveTradeSector(input.symbol);
+  const inputPlaybook = resolveTradePlaybook(input.executionClass, input.playbook);
+
   let qtyLeftToMatch = safeQty;
   const updatedOppositeLots: PaperLot[] = [];
   const newlyClosed: ClosedFifoTrade[] = [];
   let realizedGrossTotal = 0;
+  let closedCampaignId: string | undefined;
 
   // Match strictly FIFO against earliest opposite-side lots
   for (const lot of oppositeLots) {
@@ -482,6 +570,13 @@ export function executeFifoPaperOrder(
       updatedOppositeLots.push(lot);
       continue;
     }
+
+    const lotCampaignId = lot.campaignId || generateId('CMP', lot.entryTimestamp);
+    if (!closedCampaignId) {
+      closedCampaignId = lotCampaignId;
+    }
+    const lotSector = lot.sector || resolveTradeSector(lot.symbol);
+    const lotPlaybook = lot.playbook || resolveTradePlaybook(lot.executionClass);
 
     const matchQty = Math.min(lot.remainingQty, qtyLeftToMatch);
     const entryShare = matchQty / lot.remainingQty;
@@ -518,6 +613,7 @@ export function executeFifoPaperOrder(
     newlyClosed.push({
       id: generateId('TRD', ts),
       lotId: lot.id,
+      campaignId: lotCampaignId,
       symbol: lot.symbol,
       side: lot.side,
       qty: Number(matchQty.toFixed(6)),
@@ -536,13 +632,24 @@ export function executeFifoPaperOrder(
       entryOrderType: lot.orderType,
       exitOrderType: input.orderType,
       executionClass: lot.executionClass,
+      sector: lotSector,
+      playbook: lotPlaybook,
       auditSnapshot: lot.auditSnapshot,
+      conditionSnapshot: normalizeConditionSnapshot(lot.conditionSnapshot, {
+        symbol: lot.symbol,
+        direction: lot.side,
+        wasOverride: lot.executionClass === 'DISCRETIONARY_OVERRIDE',
+        auditSnapshot: lot.auditSnapshot,
+      }),
     });
 
     const newRemaining = lot.remainingQty - matchQty;
     if (newRemaining > 1e-9) {
       updatedOppositeLots.push({
         ...lot,
+        campaignId: lotCampaignId,
+        sector: lotSector,
+        playbook: lotPlaybook,
         remainingQty: Number(newRemaining.toFixed(6)),
         entryFeeUsd: Number((lot.entryFeeUsd - allocatedEntryFee).toFixed(6)),
         entrySlippageUsd: Number((lot.entrySlippageUsd - allocatedEntrySlip).toFixed(6)),
@@ -565,11 +672,28 @@ export function executeFifoPaperOrder(
     action = 'SCALE_IN';
   }
 
-  // Open new lot with any unmatched residual quantity (open, scale-in, or reversal residual)
+  // Group consecutive same-side lots under a shared campaignId until net open qty returns to 0;
+  // reversals and fresh opens start a new campaignId.
+  let openCampaignId: string | undefined;
   if (qtyLeftToMatch > 1e-9) {
+    openCampaignId =
+      action === 'SCALE_IN' && sameSideLots.length > 0
+        ? sameSideLots[0].campaignId || generateId('CMP', sameSideLots[0].entryTimestamp)
+        : generateId('CMP', ts);
+
+    // Backfill campaignId on existing same-side lots if any were legacy
+    if (action === 'SCALE_IN') {
+      for (let i = 0; i < nextSameSideLots.length; i++) {
+        if (!nextSameSideLots[i].campaignId) {
+          nextSameSideLots[i] = { ...nextSameSideLots[i], campaignId: openCampaignId };
+        }
+      }
+    }
+
     const openShare = qtyLeftToMatch / safeQty;
     const newLot: PaperLot = {
       id: generateId('LOT', ts),
+      campaignId: openCampaignId,
       symbol: input.symbol,
       side: input.side,
       initialQty: Number(qtyLeftToMatch.toFixed(6)),
@@ -583,7 +707,15 @@ export function executeFifoPaperOrder(
       entryFeeUsd: Number((friction.feeUsd * openShare).toFixed(6)),
       entrySlippageUsd: Number((friction.slippageUsd * openShare).toFixed(6)),
       executionClass: input.executionClass,
+      sector: inputSector,
+      playbook: inputPlaybook,
       auditSnapshot: input.auditSnapshot,
+      conditionSnapshot: normalizeConditionSnapshot(input.conditionSnapshot, {
+        symbol: input.symbol,
+        direction: input.side,
+        wasOverride: input.executionClass === 'DISCRETIONARY_OVERRIDE',
+        auditSnapshot: input.auditSnapshot,
+      }),
       trailingMode: 'OFF',
       trailingPct: 1.5,
       trailingAnchorPrice: friction.fillPrice,
@@ -596,8 +728,11 @@ export function executeFifoPaperOrder(
     (a, b) => a.entryTimestamp - b.entryTimestamp
   );
 
+  const fillCampaignId = openCampaignId ?? closedCampaignId ?? generateId('CMP', ts);
+
   const fill: PaperFillRecord = {
     id: generateId('FILL', ts),
+    campaignId: fillCampaignId,
     timestamp: ts,
     symbol: input.symbol,
     side: input.side,
@@ -610,6 +745,8 @@ export function executeFifoPaperOrder(
     slippageUsd: friction.slippageUsd,
     realizedPnlUsd: Number(realizedGrossTotal.toFixed(4)),
     executionClass: input.executionClass,
+    sector: inputSector,
+    playbook: inputPlaybook,
     auditSnapshot: input.auditSnapshot,
   };
 
@@ -645,7 +782,9 @@ export function armStopLimitOrder(
     stopLoss: number | null;
     takeProfit: number | null;
     executionClass: ExecutionClass;
+    playbook?: TradePlaybook;
     auditSnapshot: GateAuditSnapshot;
+    conditionSnapshot?: Partial<TradeConditionSnapshot>;
     timestamp?: number;
   }
 ): { nextState: PaperJournalState; order: PendingStopLimitOrder } {
@@ -675,7 +814,15 @@ export function armStopLimitOrder(
     stopLoss: input.stopLoss,
     takeProfit: input.takeProfit,
     executionClass: input.executionClass,
+    sector: resolveTradeSector(input.symbol),
+    playbook: resolveTradePlaybook(input.executionClass, input.playbook),
     auditSnapshot: input.auditSnapshot,
+    conditionSnapshot: normalizeConditionSnapshot(input.conditionSnapshot, {
+      symbol: input.symbol,
+      direction: input.side,
+      wasOverride: input.executionClass === 'DISCRETIONARY_OVERRIDE',
+      auditSnapshot: input.auditSnapshot,
+    }),
     createdAt: ts,
   };
 
@@ -755,7 +902,9 @@ export function evaluatePendingStopLimits(
         stopLoss: order.stopLoss,
         takeProfit: order.takeProfit,
         executionClass: order.executionClass,
+        playbook: order.playbook,
         auditSnapshot: order.auditSnapshot,
+        conditionSnapshot: order.conditionSnapshot,
         timestamp: params.timestamp,
       });
       workingState = res.nextState;
@@ -1195,6 +1344,7 @@ export function serializeLedgerJson(state: PaperJournalState): string {
       engine: 'LIQUIDITY_RADAR_INFERNO_FIFO_V1',
       config: state.config,
       analytics: computeDisciplineAnalytics(state.closedTrades),
+      openCampaigns: computeOpenCampaigns(state),
       openLots: state.openLots,
       closedTrades: state.closedTrades,
       recentFills: state.fills.slice(0, 50),
@@ -1202,4 +1352,420 @@ export function serializeLedgerJson(state: PaperJournalState): string {
     null,
     2
   );
+}
+
+// ============================================================================
+// Scale-In / Scale-Out Campaign Lifecycle, Dynamic Net Break-Even & Attribution
+// ============================================================================
+
+export interface OpenCampaignSummary {
+  campaignId: string;
+  symbol: InfernoSymbol;
+  direction: TradeDirection;
+  sector: string;
+  playbook: TradePlaybook;
+  lotCount: number;
+  partialCloseCount: number;
+  isMultiLeg: boolean;
+  remainingQty: number;
+  remainingCostBasis: number;
+  avgEntry: number;
+  realizedCampaignPnlUsd: number;
+  openFeesUsd: number;
+  exitFeeRate: number;
+  netBreakEvenPrice: number;
+  isHouseMoney: boolean;
+}
+
+/**
+ * Computes live campaign-level Weighted Avg Entry and Dynamic Net Break-Even across all open FIFO lots
+ * and any partial closes already realized under the same campaignId.
+ *
+ * Exact formulas:
+ * - LONG:  (remainingCostBasis - realizedCampaignPnlUsd + openFeesUsd) / (Q_rem * (1 - exitFeeRate))
+ * - SHORT: (remainingCostBasis + realizedCampaignPnlUsd - openFeesUsd) / (Q_rem * (1 + exitFeeRate))
+ * - isHouseMoney = (direction === 'LONG' && netBreakEvenPrice <= 0)
+ */
+export function computeOpenCampaigns(
+  state: Pick<PaperJournalState, 'openLots' | 'closedTrades' | 'config'>,
+  exitFeeRateOverride?: number
+): OpenCampaignSummary[] {
+  const exitFeeRate =
+    typeof exitFeeRateOverride === 'number' && Number.isFinite(exitFeeRateOverride)
+      ? Math.max(0, Math.min(0.05, exitFeeRateOverride))
+      : Math.max(0, (state.config?.takerFeeBps ?? 5) / 10_000);
+
+  const grouped = new Map<string, PaperLot[]>();
+  for (const lot of state.openLots) {
+    if (lot.remainingQty <= 1e-10) continue;
+    const key = lot.campaignId || `CMP-LEGACY-${lot.symbol}-${lot.side}`;
+    const bucket = grouped.get(key);
+    if (bucket) {
+      bucket.push(lot);
+    } else {
+      grouped.set(key, [lot]);
+    }
+  }
+
+  const summaries: OpenCampaignSummary[] = [];
+
+  for (const [campaignId, lots] of grouped.entries()) {
+    const first = lots[0];
+    const remainingQty = lots.reduce((acc, l) => acc + l.remainingQty, 0);
+    if (remainingQty <= 1e-10) continue;
+
+    const remainingCostBasis = lots.reduce((acc, l) => acc + l.remainingQty * l.entryPrice, 0);
+    const openFeesUsd = lots.reduce((acc, l) => acc + l.entryFeeUsd, 0);
+    const avgEntry = remainingCostBasis / remainingQty;
+
+    const matchingPartials = state.closedTrades.filter(
+      (t) =>
+        t.campaignId === campaignId &&
+        t.symbol === first.symbol &&
+        t.side === first.side
+    );
+    const partialCloseCount = matchingPartials.length;
+    const realizedCampaignPnlUsd = matchingPartials.reduce((acc, t) => acc + t.netPnlUsd, 0);
+
+    const rawNetBe =
+      first.side === 'LONG'
+        ? (remainingCostBasis - realizedCampaignPnlUsd + openFeesUsd) /
+          (remainingQty * (1 - exitFeeRate))
+        : (remainingCostBasis + realizedCampaignPnlUsd - openFeesUsd) /
+          (remainingQty * (1 + exitFeeRate));
+
+    const isHouseMoney = first.side === 'LONG' && rawNetBe <= 0;
+
+    summaries.push({
+      campaignId,
+      symbol: first.symbol,
+      direction: first.side,
+      sector: first.sector || resolveTradeSector(first.symbol),
+      playbook: first.playbook || resolveTradePlaybook(first.executionClass),
+      lotCount: lots.length,
+      partialCloseCount,
+      isMultiLeg: lots.length > 1 || partialCloseCount > 0,
+      remainingQty: Number(remainingQty.toFixed(6)),
+      remainingCostBasis: Number(remainingCostBasis.toFixed(4)),
+      avgEntry: Number(avgEntry.toFixed(6)),
+      realizedCampaignPnlUsd: Number(realizedCampaignPnlUsd.toFixed(4)),
+      openFeesUsd: Number(openFeesUsd.toFixed(6)),
+      exitFeeRate,
+      netBreakEvenPrice: Number(rawNetBe.toFixed(6)),
+      isHouseMoney,
+    });
+  }
+
+  return summaries;
+}
+
+export type LedgerReportGroupBy =
+  | 'SECTOR'
+  | 'PLAYBOOK'
+  | 'SYMBOL'
+  | 'UTC_DAY'
+  | 'UTC_WEEK'
+  | 'UTC_MONTH';
+
+export type LedgerReportMetric = 'NET_R' | 'WIN_RATE' | 'NET_PNL_USD';
+
+export interface LedgerAttributionBucket {
+  key: string;
+  label: string;
+  trades: number;
+  wins: number;
+  winRatePct: number;
+  netR: number;
+  grossR: number;
+  netPnlUsd: number;
+  overrideCount: number;
+}
+
+export interface LedgerReportData {
+  groupBy: LedgerReportGroupBy;
+  metric: LedgerReportMetric;
+  totalTrades: number;
+  totalNetR: number;
+  totalNetPnlUsd: number;
+  buckets: LedgerAttributionBucket[];
+  topEdge: LedgerAttributionBucket | null;
+  biggestLeak: LedgerAttributionBucket | null;
+}
+
+function formatUtcDayKey(tsMs: number): string {
+  const d = new Date(tsMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatUtcMonthKey(tsMs: number): string {
+  const d = new Date(tsMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+/**
+ * ISO-8601 UTC week boundary (Monday 00:00 UTC), formatted YYYY-Www.
+ */
+function formatUtcWeekKey(tsMs: number): string {
+  const d = new Date(tsMs);
+  const utc = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const dayNum = utc.getUTCDay() || 7; // Mon=1 .. Sun=7
+  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((utc.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+  return `${utc.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function computeLedgerAttribution(
+  closedTrades: readonly ClosedFifoTrade[],
+  groupBy: LedgerReportGroupBy,
+  metric: LedgerReportMetric = 'NET_R'
+): LedgerReportData {
+  const map = new Map<
+    string,
+    {
+      label: string;
+      trades: number;
+      wins: number;
+      netR: number;
+      grossR: number;
+      netPnlUsd: number;
+      overrideCount: number;
+    }
+  >();
+
+  for (const t of closedTrades) {
+    let key: string;
+    let label: string;
+    switch (groupBy) {
+      case 'SECTOR':
+        label = t.sector || resolveTradeSector(t.symbol);
+        key = label;
+        break;
+      case 'PLAYBOOK':
+        label = t.playbook || resolveTradePlaybook(t.executionClass);
+        key = label;
+        break;
+      case 'SYMBOL':
+        label = t.symbol;
+        key = label;
+        break;
+      case 'UTC_DAY':
+        key = formatUtcDayKey(t.closedAt);
+        label = `${key} UTC`;
+        break;
+      case 'UTC_WEEK':
+        key = formatUtcWeekKey(t.closedAt);
+        label = `${key} UTC`;
+        break;
+      case 'UTC_MONTH':
+        key = formatUtcMonthKey(t.closedAt);
+        label = `${key} UTC`;
+        break;
+    }
+
+    const curr = map.get(key) ?? {
+      label,
+      trades: 0,
+      wins: 0,
+      netR: 0,
+      grossR: 0,
+      netPnlUsd: 0,
+      overrideCount: 0,
+    };
+
+    curr.trades += 1;
+    if (t.netPnlUsd > 0) curr.wins += 1;
+    if (typeof t.netR === 'number' && Number.isFinite(t.netR)) {
+      curr.netR += t.netR;
+    }
+    if (typeof t.grossR === 'number' && Number.isFinite(t.grossR)) {
+      curr.grossR += t.grossR;
+    }
+    curr.netPnlUsd += t.netPnlUsd;
+    if (t.executionClass === 'DISCRETIONARY_OVERRIDE') {
+      curr.overrideCount += 1;
+    }
+
+    map.set(key, curr);
+  }
+
+  const buckets: LedgerAttributionBucket[] = Array.from(map.entries()).map(([key, v]) => ({
+    key,
+    label: v.label,
+    trades: v.trades,
+    wins: v.wins,
+    winRatePct: v.trades > 0 ? Number(((v.wins / v.trades) * 100).toFixed(1)) : 0,
+    netR: Number(v.netR.toFixed(2)),
+    grossR: Number(v.grossR.toFixed(2)),
+    netPnlUsd: Number(v.netPnlUsd.toFixed(2)),
+    overrideCount: v.overrideCount,
+  }));
+
+  const isChronological =
+    groupBy === 'UTC_DAY' || groupBy === 'UTC_WEEK' || groupBy === 'UTC_MONTH';
+
+  const getMetricValue = (b: LedgerAttributionBucket): number => {
+    if (metric === 'WIN_RATE') return b.winRatePct;
+    if (metric === 'NET_PNL_USD') return b.netPnlUsd;
+    return b.netR;
+  };
+
+  if (isChronological) {
+    // Most recent UTC bucket first
+    buckets.sort((a, b) => b.key.localeCompare(a.key));
+  } else {
+    buckets.sort((a, b) => {
+      const diff = getMetricValue(b) - getMetricValue(a);
+      if (Math.abs(diff) > 1e-9) return diff;
+      return b.netPnlUsd - a.netPnlUsd;
+    });
+  }
+
+  let topEdge: LedgerAttributionBucket | null = null;
+  let biggestLeak: LedgerAttributionBucket | null = null;
+
+  if (buckets.length > 0) {
+    const ranked = [...buckets].sort((a, b) => {
+      const diff = getMetricValue(b) - getMetricValue(a);
+      if (Math.abs(diff) > 1e-9) return diff;
+      return b.netPnlUsd - a.netPnlUsd;
+    });
+    topEdge = ranked[0];
+    if (ranked.length > 1) {
+      biggestLeak = ranked[ranked.length - 1];
+    } else if (ranked[0].netR < 0 || ranked[0].netPnlUsd < 0) {
+      biggestLeak = ranked[0];
+    }
+  }
+
+  const totalNetR = Number(
+    buckets.reduce((acc, b) => acc + b.netR, 0).toFixed(2)
+  );
+  const totalNetPnlUsd = Number(
+    buckets.reduce((acc, b) => acc + b.netPnlUsd, 0).toFixed(2)
+  );
+
+  return {
+    groupBy,
+    metric,
+    totalTrades: closedTrades.length,
+    totalNetR,
+    totalNetPnlUsd,
+    buckets,
+    topEdge,
+    biggestLeak,
+  };
+}
+
+/**
+ * Compact (<250 token) functionResponse summary for Gemini `render_ledger_report` tool calls.
+ */
+export function buildLedgerReportFunctionResponse(
+  report: LedgerReportData
+): Record<string, unknown> {
+  return {
+    ok: true,
+    groupBy: report.groupBy,
+    metric: report.metric,
+    totalTrades: report.totalTrades,
+    totalNetR: report.totalNetR,
+    totalNetPnlUsd: report.totalNetPnlUsd,
+    topEdge: report.topEdge
+      ? {
+          label: report.topEdge.label,
+          netR: report.topEdge.netR,
+          winRatePct: report.topEdge.winRatePct,
+          trades: report.topEdge.trades,
+        }
+      : null,
+    biggestLeak: report.biggestLeak
+      ? {
+          label: report.biggestLeak.label,
+          netR: report.biggestLeak.netR,
+          winRatePct: report.biggestLeak.winRatePct,
+          trades: report.biggestLeak.trades,
+        }
+      : null,
+    buckets: report.buckets.slice(0, 6).map((b) => ({
+      label: b.label,
+      n: b.trades,
+      wr: b.winRatePct,
+      netR: b.netR,
+      netUsd: b.netPnlUsd,
+      ovr: b.overrideCount,
+    })),
+  };
+}
+
+export interface ClosedCampaignGroup {
+  campaignId: string;
+  symbol: InfernoSymbol;
+  side: TradeDirection;
+  sector: string;
+  playbook: TradePlaybook;
+  trades: ClosedFifoTrade[];
+  isMultiFill: boolean;
+  totalQty: number;
+  totalNetPnlUsd: number;
+  totalNetR: number | null;
+  totalDragUsd: number;
+  hasOverride: boolean;
+  latestClosedAt: number;
+}
+
+/**
+ * Groups closed FIFO trades by campaignId (preserving newest-first display order)
+ * so multi-fill campaigns render as a crisp collapsible parent row with individual fills expandable underneath.
+ */
+export function groupClosedTradesByCampaign(
+  closedTrades: readonly ClosedFifoTrade[]
+): ClosedCampaignGroup[] {
+  const byCampaign = new Map<string, ClosedFifoTrade[]>();
+  const order: string[] = [];
+
+  for (const tr of closedTrades) {
+    const cid = tr.campaignId || `SINGLE-${tr.id}`;
+    const existing = byCampaign.get(cid);
+    if (existing) {
+      existing.push(tr);
+    } else {
+      byCampaign.set(cid, [tr]);
+      order.push(cid);
+    }
+  }
+
+  return order.map((campaignId) => {
+    const trades = byCampaign.get(campaignId)!;
+    const head = trades[0];
+    const totalQty = trades.reduce((acc, t) => acc + t.qty, 0);
+    const totalNetPnlUsd = trades.reduce((acc, t) => acc + t.netPnlUsd, 0);
+    const totalDragUsd = trades.reduce((acc, t) => acc + t.feeUsd + t.slippageUsd, 0);
+    const rTrades = trades.filter((t) => typeof t.netR === 'number' && Number.isFinite(t.netR));
+    const totalNetR =
+      rTrades.length > 0
+        ? Number(rTrades.reduce((acc, t) => acc + (t.netR ?? 0), 0).toFixed(2))
+        : null;
+    const latestClosedAt = Math.max(...trades.map((t) => t.closedAt));
+
+    return {
+      campaignId,
+      symbol: head.symbol,
+      side: head.side,
+      sector: head.sector || resolveTradeSector(head.symbol),
+      playbook: head.playbook || resolveTradePlaybook(head.executionClass),
+      trades,
+      isMultiFill: trades.length > 1,
+      totalQty: Number(totalQty.toFixed(6)),
+      totalNetPnlUsd: Number(totalNetPnlUsd.toFixed(4)),
+      totalNetR,
+      totalDragUsd: Number(totalDragUsd.toFixed(4)),
+      hasOverride: trades.some((t) => t.executionClass === 'DISCRETIONARY_OVERRIDE'),
+      latestClosedAt,
+    };
+  });
 }

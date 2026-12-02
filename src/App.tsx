@@ -32,11 +32,18 @@ import {
 } from './quant/chartAnnotations';
 import {
   auditCardToFunctionResponse,
+  normalizeAuditSymbol,
+  radarToFunctionResponse,
   runCraneStrikeAudit,
   scanCraneRadar,
   type CraneAuditMacroBridge,
 } from './quant/craneAuditRunner';
 import { evaluateCraneStrike } from './quant/craneStrike';
+import {
+  applyExpectedMoveTargetCheck,
+  fetchExpectedMove,
+  type ExpectedMoveResult,
+} from './quant/expectedMove';
 import { computeGannSquareOf9 } from './quant/gann';
 import { computeDualHurst } from './quant/hurst';
 import type { OrderBlockZone } from './quant/infernoCore';
@@ -58,6 +65,7 @@ import {
   buildCryptoSectorTutorSummary,
   createInitialCryptoSectorFlowSnapshot,
   CryptoSectorFlowManager,
+  getSectorForSymbol,
   type CryptoSectorFlowSnapshot,
 } from './services/cryptoSectorFlow';
 import {
@@ -97,10 +105,17 @@ import {
   readMacroCache,
 } from './services/macroService';
 import {
+  fetchCryptoCatalystsClient,
+  type CryptoCatalystItem,
+} from './services/newsFeed';
+import {
   armStopLimitOrder,
   buildGateAuditSnapshot,
+  buildLedgerReportFunctionResponse,
   cancelPendingOrder,
   computeDisciplineAnalytics,
+  computeLedgerAttribution,
+  computeOpenCampaigns,
   createInitialPaperJournalState,
   evaluatePendingStopLimits,
   executeFifoPaperOrder,
@@ -109,6 +124,8 @@ import {
   savePaperJournalState,
   updateLotTrailingConfig,
   type ExecutionClass,
+  type LedgerReportGroupBy,
+  type LedgerReportMetric,
   type PaperJournalState,
   type PaperLot,
   type PaperOrderType,
@@ -126,6 +143,22 @@ import {
   type TutorToolResponseItem,
 } from './services/socraticTutorService';
 import { composeDashboardSnapshot } from './services/snapshotComposer';
+import {
+  appendAutoPostMortemsToState,
+  deleteDeskRuleInState,
+  loadTradeMemoryState,
+  normalizeConditionSnapshot,
+  normalizeCraneState,
+  parseGate0StageFromRegime,
+  queryTradeMemory,
+  savePostMortemInState,
+  saveTradeMemoryState,
+  upsertDeskRuleInState,
+  type PersistedTradeMemoryState,
+  type TradeConditionSnapshot,
+  type TradeMemoryContext,
+  type TradeMemoryQueryFilter,
+} from './services/tradeMemory';
 import type { PillarId, TelemetryTabId, Timeframe, TrailContrast } from './types/liquidity';
 import {
   getWhaleThresholdForPillar,
@@ -229,6 +262,9 @@ export default function App() {
   const [sentiment, setSentiment] = useState<SentimentApiResponse>(
     () => FALLBACK_SENTIMENT_RESPONSE
   );
+  const [rawExpectedMove, setRawExpectedMove] = useState<ExpectedMoveResult | null>(null);
+  const [catalysts, setCatalysts] = useState<CryptoCatalystItem[]>([]);
+  const [catalystsLoading, setCatalystsLoading] = useState<boolean>(false);
 
   const infernoHtfInterval = getHtfIntervalForLtf(infernoInterval);
 
@@ -238,10 +274,19 @@ export default function App() {
     }
   }, [activeLens, infernoHydrated]);
 
-  // FIFO Paper-Trading Journal + Local Lab Backtest + Socratic Tutor state (persisted across lens/dock switches)
+  // FIFO Paper-Trading Journal + Trade Memory + Local Lab Backtest + Socratic Tutor state (persisted across lens/dock switches)
   const [journalState, setJournalState] = useState<PaperJournalState>(() =>
     loadPaperJournalState()
   );
+  const [tradeMemoryState, setTradeMemoryState] = useState<PersistedTradeMemoryState>(() =>
+    loadTradeMemoryState()
+  );
+  const tradeMemoryStateRef = useRef<PersistedTradeMemoryState>(tradeMemoryState);
+  tradeMemoryStateRef.current = tradeMemoryState;
+  const seenClosedTradeIdsRef = useRef<Set<string>>(
+    new Set(journalState.closedTrades.map((t) => t.id))
+  );
+
   const [lastBacktest, setLastBacktest] = useState<BacktestRunResult | null>(null);
   const [tutorModel, setTutorModel] = useState<string>(() => getStoredTutorModel());
   const [tutorMessages, setTutorMessages] = useState<TutorChatMessage[]>([]);
@@ -249,16 +294,22 @@ export default function App() {
   const [tutorServerConfigured, setTutorServerConfigured] = useState<boolean | null>(null);
   const userToggledTutorModeRef = useRef<boolean>(false);
 
-  // Dedicated AI chart annotations state (auto-cleared on symbol or interval switch)
+  // Dedicated AI chart annotations state (auto-cleared on manual symbol or interval switch)
   const [aiAnnotations, setAiAnnotations] = useState<AiChartAnnotation[]>([]);
   const aiAnnotationsRef = useRef<AiChartAnnotation[]>(aiAnnotations);
   aiAnnotationsRef.current = aiAnnotations;
+  const preserveAnnotationsKeyRef = useRef<string | null>(null);
   const visibleCandleRangeRef = useRef<{ startIdx: number; endIdx: number }>({
     startIdx: 0,
     endIdx: 0,
   });
 
   useEffect(() => {
+    const key = `${infernoSymbol}:${infernoInterval}`;
+    if (preserveAnnotationsKeyRef.current === key) {
+      preserveAnnotationsKeyRef.current = null;
+      return;
+    }
     setAiAnnotations([]);
     aiAnnotationsRef.current = [];
   }, [infernoSymbol, infernoInterval]);
@@ -290,6 +341,26 @@ export default function App() {
   useEffect(() => {
     savePaperJournalState(journalState);
   }, [journalState]);
+
+  useEffect(() => {
+    saveTradeMemoryState(tradeMemoryState);
+  }, [tradeMemoryState]);
+
+  // Auto-generate deterministic baseline post-mortems whenever new FIFO trades close
+  useEffect(() => {
+    const unseen = journalState.closedTrades.filter(
+      (t) => !seenClosedTradeIdsRef.current.has(t.id)
+    );
+    if (unseen.length === 0) return;
+    for (const t of unseen) {
+      seenClosedTradeIdsRef.current.add(t.id);
+    }
+    setTradeMemoryState((prev) => {
+      const next = appendAutoPostMortemsToState(prev, unseen);
+      tradeMemoryStateRef.current = next;
+      return next;
+    });
+  }, [journalState.closedTrades]);
 
   // Live refs for zero-restart order-flow routing and clean flash timer cleanup
   const whaleThresholdsRef = useRef<WhaleThresholds>(whaleThresholds);
@@ -591,6 +662,48 @@ export default function App() {
     };
   }, [infernoHydrated, infernoSymbol, infernoInterval, infernoHtfInterval]);
 
+  // 4b. Keyless 1D / 1W Crypto Expected Move Envelope (15-min per-symbol cache via Binance 1d klines)
+  useEffect(() => {
+    if (!infernoHydrated) return;
+    const controller = new AbortController();
+    let active = true;
+    fetchExpectedMove(infernoSymbol, null, controller.signal)
+      .then((res) => {
+        if (active) setRawExpectedMove(res);
+      })
+      .catch(() => {
+        if (active && !controller.signal.aborted) {
+          setRawExpectedMove(null);
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [infernoHydrated, infernoSymbol]);
+
+  // 4c. Live Crypto RSS Catalyst Feed (/api/news, 10-min server SWR cache)
+  useEffect(() => {
+    if (!infernoHydrated) return;
+    const controller = new AbortController();
+    let active = true;
+    setCatalystsLoading(true);
+    fetchCryptoCatalystsClient(infernoSymbol, controller.signal)
+      .then((res) => {
+        if (!active) return;
+        setCatalysts(res.items);
+        setCatalystsLoading(false);
+      })
+      .catch(() => {
+        if (!active || controller.signal.aborted) return;
+        setCatalystsLoading(false);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [infernoHydrated, infernoSymbol]);
+
   // Allow Escape key to dismiss floating anchor breakdown card
   useEffect(() => {
     if (!selectedAnchor || settingsOpen) return;
@@ -843,6 +956,142 @@ export default function App() {
     [journalState.closedTrades]
   );
 
+  const openCampaigns = useMemo(
+    () => computeOpenCampaigns(journalState),
+    [journalState]
+  );
+
+  const infernoExpectedMove = useMemo(() => {
+    const activeTarget =
+      infernoCraneStrike?.coreEvaluation?.gates.g5Geometry?.tp1Poc ??
+      infernoCraneStrike?.riskGeometry?.targetPrice ??
+      null;
+    return applyExpectedMoveTargetCheck(rawExpectedMove, activeTarget);
+  }, [rawExpectedMove, infernoCraneStrike]);
+
+  const currentTradeConditions = useMemo<TradeConditionSnapshot>(() => {
+    const closestGannDist =
+      infernoGann?.activeConfluences?.[0]?.distancePct ??
+      (infernoGann?.levels && infernoGann.levels.length > 0
+        ? Math.min(...infernoGann.levels.map((l) => l.distancePct))
+        : 1.5);
+    return normalizeConditionSnapshot({
+      hurst: infernoDualHurst?.asset.hurst ?? 0.5,
+      gannDistancePct: closestGannDist,
+      fundingRateZScore:
+        typeof infernoDerivativesMetrics.fundingRateZScore === 'number'
+          ? infernoDerivativesMetrics.fundingRateZScore
+          : (infernoActiveFundingRate - 0.0001) / 0.00025,
+      fearGreed: sentiment.crypto.value,
+      gate0Stage: parseGate0StageFromRegime(snapshot.regimeLabel),
+      craneState: normalizeCraneState(infernoCraneStrike?.craneState),
+      direction: infernoDirection,
+      wasOverride: false,
+      sector: getSectorForSymbol(infernoSymbol)?.name ?? 'Other',
+      interval: infernoInterval,
+    });
+  }, [
+    infernoDualHurst,
+    infernoGann,
+    infernoDerivativesMetrics.fundingRateZScore,
+    infernoActiveFundingRate,
+    sentiment.crypto.value,
+    snapshot.regimeLabel,
+    infernoCraneStrike?.craneState,
+    infernoDirection,
+    infernoSymbol,
+    infernoInterval,
+  ]);
+
+  const liveTradeMemory = useMemo<TradeMemoryContext>(
+    () =>
+      queryTradeMemory(
+        currentTradeConditions,
+        journalState.closedTrades,
+        tradeMemoryState
+      ),
+    [currentTradeConditions, journalState.closedTrades, tradeMemoryState]
+  );
+
+  const currentTradeConditionsRef = useRef<TradeConditionSnapshot>(currentTradeConditions);
+  currentTradeConditionsRef.current = currentTradeConditions;
+  const closedTradesRef = useRef(journalState.closedTrades);
+  closedTradesRef.current = journalState.closedTrades;
+
+  const handleQueryTradeMemory = (filter?: TradeMemoryQueryFilter): TradeMemoryContext => {
+    return queryTradeMemory(
+      currentTradeConditionsRef.current,
+      closedTradesRef.current,
+      tradeMemoryStateRef.current,
+      filter
+    );
+  };
+
+  const handleSaveDeskLesson = (args: {
+    rule?: string;
+    tradeId?: string;
+    postMortem?: string;
+  }): Record<string, unknown> => {
+    const ruleText = typeof args.rule === 'string' ? args.rule.trim() : '';
+    const tradeId = typeof args.tradeId === 'string' ? args.tradeId.trim() : '';
+    const postMortem = typeof args.postMortem === 'string' ? args.postMortem.trim() : '';
+
+    if (!ruleText && !(tradeId && postMortem)) {
+      return {
+        ok: false,
+        error: 'Provide either a concise rule or both tradeId and postMortem.',
+      };
+    }
+
+    let working = tradeMemoryStateRef.current;
+    let savedRule: string | null = null;
+    let replacedOldest = false;
+    let savedPostMortemId: string | null = null;
+
+    if (ruleText) {
+      const res = upsertDeskRuleInState(working, ruleText);
+      working = res.nextState;
+      savedRule = res.rule?.text ?? null;
+      replacedOldest = res.replacedOldest;
+    }
+
+    if (tradeId && postMortem) {
+      const matchedTrade = closedTradesRef.current.find((t) => t.id === tradeId);
+      const res = savePostMortemInState(working, {
+        tradeId,
+        lesson: postMortem,
+        symbol: matchedTrade?.symbol ?? infernoSymbolRef.current,
+        netR:
+          typeof matchedTrade?.netR === 'number' && Number.isFinite(matchedTrade.netR)
+            ? matchedTrade.netR
+            : null,
+      });
+      working = res.nextState;
+      savedPostMortemId = res.item?.tradeId ?? null;
+    }
+
+    tradeMemoryStateRef.current = working;
+    setTradeMemoryState(working);
+
+    return {
+      ok: true,
+      savedRule,
+      replacedOldest,
+      savedPostMortemId,
+      activeRulesCount: working.activeRules.length,
+      activeRules: working.activeRules.map((r) => r.text),
+      recentPostMortemsCount: working.recentPostMortems.length,
+    };
+  };
+
+  const handleDeleteDeskRule = (ruleId: string) => {
+    setTradeMemoryState((prev) => {
+      const next = deleteDeskRuleInState(prev, ruleId);
+      tradeMemoryStateRef.current = next;
+      return next;
+    });
+  };
+
   const liveTelemetrySnapshot = useMemo(
     () =>
       buildTutorTelemetryContext({
@@ -863,6 +1112,8 @@ export default function App() {
         cvd1sUsd: infernoActiveCvd1sUsd,
         craneStrike: infernoCraneStrike,
         fills: journalState.fills,
+        openLotsCount: journalState.openLots.length,
+        closedTradesCount: journalState.closedTrades.length,
         cryptoFearGreed: {
           value: sentiment.crypto.value,
           classification: sentiment.crypto.classification,
@@ -908,6 +1159,15 @@ export default function App() {
               pyramiding: lastBacktest.options.pyramiding,
             }
           : null,
+        expectedMove: infernoExpectedMove
+          ? {
+              em1dPct: infernoExpectedMove.em1dPct,
+              em1wPct: infernoExpectedMove.em1wPct,
+              tp1Outside1dEm: infernoExpectedMove.tp1Outside1dEm,
+              tp1EmMultiple: infernoExpectedMove.tp1EmMultiple,
+            }
+          : null,
+        catalysts,
       }),
     [
       activeLens,
@@ -927,11 +1187,15 @@ export default function App() {
       infernoActiveCvd1sUsd,
       infernoCraneStrike,
       journalState.fills,
+      journalState.openLots.length,
+      journalState.closedTrades.length,
       sentiment.crypto,
       activeTradfiSentiment,
       cryptoSectorTutorSummary,
       ledgerDisciplineAnalytics,
       lastBacktest,
+      infernoExpectedMove,
+      catalysts,
     ]
   );
 
@@ -993,11 +1257,12 @@ export default function App() {
   const handleExecuteChartTools = async (
     calls: TutorToolCallItem[]
   ): Promise<TutorToolExecutionBundle> => {
-    const liveCandles = infernoCandlesRef.current;
-    const livePrice = infernoCurrentPriceRef.current;
-    const liveVp = infernoVolumeProfileRef.current;
-    const liveOb = infernoOrderBlocksRef.current;
-    const liveCrane = infernoCraneStrikeRef.current;
+    let activeSymbol = infernoSymbolRef.current;
+    let liveCandles = infernoCandlesRef.current;
+    let livePrice = infernoCurrentPriceRef.current;
+    let liveVp = infernoVolumeProfileRef.current;
+    let liveOb = infernoOrderBlocksRef.current;
+    let liveCrane = infernoCraneStrikeRef.current;
 
     const functionResponses: TutorToolResponseItem[] = [];
     const summaries: string[] = [];
@@ -1006,32 +1271,147 @@ export default function App() {
     let workingAnnotations = aiAnnotationsRef.current;
     let annotationsMutated = false;
 
-    const coreCandles = liveCandles.length > 0 ? candlesToInfernoCandles(liveCandles) : [];
-    const vpFull = volumeProfileResultToSnapshot(liveVp);
-    const range = visibleCandleRangeRef.current;
-    let vpView = vpFull;
-    if (
-      liveCandles.length > 0 &&
-      range.endIdx > range.startIdx &&
-      range.endIdx < liveCandles.length
-    ) {
-      const visibleSlice = liveCandles.slice(range.startIdx, range.endIdx + 1);
-      if (visibleSlice.length >= 10) {
-        vpView = volumeProfileResultToSnapshot(computeVolumeProfile(visibleSlice, 80));
+    const buildMarkingInputs = (
+      candlesInput: Candle[],
+      priceInput: number,
+      vpInput: ReturnType<typeof computeVolumeProfile> | null,
+      obInput: ReturnType<typeof detectOrderBlocks> | null,
+      craneInput: typeof liveCrane,
+      useViewportSlice: boolean
+    ) => {
+      const nextCoreCandles = candlesInput.length > 0 ? candlesToInfernoCandles(candlesInput) : [];
+      const nextVpFull = volumeProfileResultToSnapshot(vpInput);
+      const range = visibleCandleRangeRef.current;
+      let nextVpView = nextVpFull;
+      if (
+        useViewportSlice &&
+        candlesInput.length > 0 &&
+        range.endIdx > range.startIdx &&
+        range.endIdx < candlesInput.length
+      ) {
+        const visibleSlice = candlesInput.slice(range.startIdx, range.endIdx + 1);
+        if (visibleSlice.length >= 10) {
+          nextVpView = volumeProfileResultToSnapshot(computeVolumeProfile(visibleSlice, 80));
+        }
       }
-    }
+      const nextObZones: OrderBlockZone[] = (obInput?.blocks ?? []).map((b) => ({
+        id: b.id,
+        top: b.high,
+        bottom: b.low,
+        type: b.direction === 'BULLISH' ? 'BULL' : 'BEAR',
+        mitigated: b.status !== 'UNMITIGATED',
+        isDisplacement: b.displacementAtrMultiple >= 1.5,
+      }));
+      const nextFvgZone = craneInput?.coreEvaluation?.gates.g4Microstructure.fvgZone ?? null;
+      return {
+        coreCandles: nextCoreCandles,
+        livePrice:
+          priceInput > 0
+            ? priceInput
+            : candlesInput.length > 0
+              ? candlesInput[candlesInput.length - 1].close
+              : 0,
+        vpFull: nextVpFull,
+        vpView: nextVpView,
+        obZones: nextObZones,
+        fvgZone: nextFvgZone,
+      };
+    };
 
-    const obZones: OrderBlockZone[] = (liveOb?.blocks ?? []).map((b) => ({
-      id: b.id,
-      top: b.high,
-      bottom: b.low,
-      type: b.direction === 'BULLISH' ? 'BULL' : 'BEAR',
-      mitigated: b.status !== 'UNMITIGATED',
-      isDisplacement: b.displacementAtrMultiple >= 1.5,
-    }));
-    const fvgZone = liveCrane?.coreEvaluation?.gates.g4Microstructure.fvgZone ?? null;
+    let markingInputs = buildMarkingInputs(liveCandles, livePrice, liveVp, liveOb, liveCrane, true);
 
     for (const call of calls) {
+      if (call.name === 'query_trade_memory') {
+        const args = call.args ?? {};
+        const filter: TradeMemoryQueryFilter = {
+          symbol: typeof args.symbol === 'string' && args.symbol.trim() ? args.symbol.trim() : undefined,
+          overridesOnly: Boolean(args.overridesOnly),
+        };
+        const memoryResult = handleQueryTradeMemory(filter);
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: {
+            ok: true,
+            filter,
+            totalClosedTrades: memoryResult.totalClosedTrades,
+            openLotsCount: journalState.openLots.length,
+            nearest20Stats: memoryResult.nearest20Stats,
+            nearest3: memoryResult.nearest3,
+            activeRules: memoryResult.activeRules,
+            recentPostMortems: memoryResult.recentPostMortems,
+          },
+        });
+        const st = memoryResult.nearest20Stats;
+        summaries.push(
+          st.sampleSize > 0
+            ? `Queried Trade Memory: ${st.sampleSize} matched setups (${st.winRatePct.toFixed(1)}% WR, avg ${st.avgNetR >= 0 ? '+' : ''}${st.avgNetR.toFixed(2)}R, ${memoryResult.activeRules.length}/3 Desk Rules).`
+            : `Queried Trade Memory: 0 matched closed trades (${journalState.openLots.length} open · ${memoryResult.activeRules.length}/3 Desk Rules).`
+        );
+        continue;
+      }
+
+      if (call.name === 'save_desk_lesson') {
+        const args = call.args ?? {};
+        const saveRes = handleSaveDeskLesson({
+          rule: typeof args.rule === 'string' ? args.rule : undefined,
+          tradeId: typeof args.tradeId === 'string' ? args.tradeId : undefined,
+          postMortem: typeof args.postMortem === 'string' ? args.postMortem : undefined,
+        });
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: saveRes,
+        });
+        summaries.push(
+          saveRes.ok
+            ? `Saved desk lesson (${saveRes.activeRulesCount ?? 0}/3 active Desk Rules).`
+            : `Desk lesson save skipped: ${String(saveRes.error ?? 'invalid args')}`
+        );
+        continue;
+      }
+
+      if (call.name === 'render_ledger_report') {
+        const args = call.args ?? {};
+        const allowedGroupBy: LedgerReportGroupBy[] = [
+          'SECTOR',
+          'PLAYBOOK',
+          'SYMBOL',
+          'UTC_DAY',
+          'UTC_WEEK',
+          'UTC_MONTH',
+        ];
+        const allowedMetrics: LedgerReportMetric[] = ['NET_R', 'WIN_RATE', 'NET_PNL_USD'];
+        const rawGroupBy =
+          typeof args.groupBy === 'string' ? args.groupBy.toUpperCase() : 'PLAYBOOK';
+        const rawMetric =
+          typeof args.metric === 'string' ? args.metric.toUpperCase() : 'NET_R';
+        const groupBy: LedgerReportGroupBy = allowedGroupBy.includes(
+          rawGroupBy as LedgerReportGroupBy
+        )
+          ? (rawGroupBy as LedgerReportGroupBy)
+          : 'PLAYBOOK';
+        const metric: LedgerReportMetric = allowedMetrics.includes(
+          rawMetric as LedgerReportMetric
+        )
+          ? (rawMetric as LedgerReportMetric)
+          : 'NET_R';
+
+        const report = computeLedgerAttribution(closedTradesRef.current, groupBy, metric);
+        richAttachments.push({ kind: 'ledger_report', report });
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: buildLedgerReportFunctionResponse(report),
+        });
+        summaries.push(
+          report.totalTrades > 0
+            ? `Rendered ledger report (${groupBy} · ${metric}, ${report.totalTrades} fills): Top ${report.topEdge?.label ?? '—'} · Leak ${report.biggestLeak?.label ?? '—'}.`
+            : `Rendered ledger report (${groupBy} · ${metric}): 0 closed paper trades yet.`
+        );
+        continue;
+      }
+
       if (call.name === 'run_crane_strike_audit') {
         try {
           const args = call.args ?? {};
@@ -1085,20 +1465,7 @@ export default function App() {
           functionResponses.push({
             id: call.id,
             name: call.name,
-            response: {
-              ok: true,
-              interval: radarData.interval,
-              htfInterval: radarData.htfInterval,
-              scannedCount: radarData.scannedCount,
-              rankings: radarData.rows.map((r) => ({
-                rank: r.rank,
-                symbol: r.symbol,
-                state: r.state,
-                craneScore: r.craneScore,
-                hurst: r.hurst,
-                note: r.vetoOrTriggerNote,
-              })),
-            },
+            response: radarToFunctionResponse(radarData),
           });
           const leader = radarData.rows[0];
           summaries.push(
@@ -1118,12 +1485,77 @@ export default function App() {
         continue;
       }
 
+      // Cross-symbol chart-marking auto-switch & 1,000-candle hydration
+      const isChartMarker =
+        call.name === 'mark_trendline' ||
+        call.name === 'mark_support_resistance' ||
+        call.name === 'mark_volume_profile' ||
+        call.name === 'mark_order_blocks';
+
+      if (isChartMarker) {
+        const rawSym = call.args?.symbol;
+        const targetSymbol =
+          typeof rawSym === 'string' && rawSym.trim().length > 0
+            ? normalizeAuditSymbol(rawSym, activeSymbol)
+            : activeSymbol;
+
+        if (targetSymbol !== activeSymbol || liveCandles.length === 0) {
+          try {
+            const activeIv = infernoIntervalRef.current;
+            const hydratedCandles = await fetchHistoricalCandles(targetSymbol, activeIv, undefined, 1000);
+            if (hydratedCandles.length > 0) {
+              const switchedPair = targetSymbol !== activeSymbol;
+              activeSymbol = targetSymbol;
+              liveCandles = hydratedCandles;
+              livePrice = hydratedCandles[hydratedCandles.length - 1].close;
+              liveVp = computeVolumeProfile(hydratedCandles, 80);
+              liveOb = detectOrderBlocks(hydratedCandles);
+              liveCrane = null;
+
+              if (switchedPair) {
+                workingAnnotations = [];
+              }
+
+              preserveAnnotationsKeyRef.current = `${targetSymbol}:${activeIv}`;
+              infernoSymbolRef.current = targetSymbol;
+              infernoCandlesRef.current = hydratedCandles;
+              setInfernoSymbol(targetSymbol);
+              setInfernoCandles(hydratedCandles);
+              setInfernoHydrated(true);
+              setActiveLens('inferno-desk');
+
+              markingInputs = buildMarkingInputs(
+                liveCandles,
+                livePrice,
+                liveVp,
+                liveOb,
+                liveCrane,
+                false
+              );
+            }
+          } catch (err: unknown) {
+            const errMsg =
+              err instanceof Error
+                ? err.message
+                : `Failed to hydrate 1,000 live candles for ${targetSymbol}.`;
+            functionResponses.push({
+              id: call.id,
+              name: call.name,
+              response: { ok: false, symbol: targetSymbol, error: errMsg },
+            });
+            summaries.push(`${call.name} (${targetSymbol}) failed: ${errMsg}`);
+            continue;
+          }
+        }
+      }
+
       if (liveCandles.length === 0) {
         functionResponses.push({
           id: call.id,
           name: call.name,
           response: {
             ok: false,
+            symbol: activeSymbol,
             error:
               'Inferno Desk has 0 hydrated candles. Switch to INFERNO DESK to load 1,000 live candles before marking chart geometry.',
           },
@@ -1135,21 +1567,28 @@ export default function App() {
       }
 
       const result = executeChartAnnotationTool(workingAnnotations, call, {
-        candles: coreCandles,
-        livePrice: livePrice > 0 ? livePrice : liveCandles[liveCandles.length - 1].close,
-        vpFull,
-        vpView,
-        orderBlocks: obZones,
-        fvgZone,
+        candles: markingInputs.coreCandles,
+        livePrice: markingInputs.livePrice,
+        vpFull: markingInputs.vpFull,
+        vpView: markingInputs.vpView,
+        orderBlocks: markingInputs.obZones,
+        fvgZone: markingInputs.fvgZone,
       });
       workingAnnotations = result.nextAnnotations;
       annotationsMutated = true;
       functionResponses.push({
         id: call.id,
         name: call.name,
-        response: result.responsePayload,
+        response: {
+          ...result.responsePayload,
+          symbol: activeSymbol,
+        },
       });
-      summaries.push(result.summaryText);
+      summaries.push(
+        result.summaryText.includes(activeSymbol)
+          ? result.summaryText
+          : `${activeSymbol}: ${result.summaryText}`
+      );
     }
 
     if (annotationsMutated) {
@@ -1209,6 +1648,20 @@ export default function App() {
 
     const refPrice = liveMarkPrices[params.symbol] ?? infernoCurrentPrice;
     const book = params.symbol === infernoSymbol ? infernoOrderBook : null;
+    const entryConditionSnapshot = normalizeConditionSnapshot(
+      {
+        ...currentTradeConditions,
+        direction: params.side,
+        wasOverride: params.executionClass === 'DISCRETIONARY_OVERRIDE',
+        sector: getSectorForSymbol(params.symbol)?.name ?? 'Other',
+      },
+      {
+        symbol: params.symbol,
+        direction: params.side,
+        wasOverride: params.executionClass === 'DISCRETIONARY_OVERRIDE',
+        auditSnapshot,
+      }
+    );
 
     if (
       params.orderType === 'STOP_LIMIT' &&
@@ -1227,6 +1680,7 @@ export default function App() {
           takeProfit: params.takeProfit,
           executionClass: params.executionClass,
           auditSnapshot,
+          conditionSnapshot: entryConditionSnapshot,
         });
         return nextState;
       });
@@ -1245,6 +1699,7 @@ export default function App() {
         takeProfit: params.takeProfit,
         executionClass: params.executionClass,
         auditSnapshot,
+        conditionSnapshot: entryConditionSnapshot,
       });
       return nextState;
     });
@@ -1307,6 +1762,7 @@ export default function App() {
   };
 
   const handleResetPaperJournal = () => {
+    seenClosedTradeIdsRef.current.clear();
     setJournalState((prev) => createInitialPaperJournalState(prev.config.initialEquityUsd));
   };
 
@@ -1541,6 +1997,10 @@ export default function App() {
             volumeProfile={infernoVolumeProfile}
             craneStrike={infernoCraneStrike}
             journalState={journalState}
+            openCampaigns={openCampaigns}
+            expectedMove={infernoExpectedMove}
+            catalysts={catalysts}
+            catalystsLoading={catalystsLoading}
             onExecuteOrder={handleExecutePaperOrder}
             onCancelPendingOrder={handleCancelPendingOrder}
             onUpdateLotTrailing={handleUpdateLotTrailing}
@@ -1553,6 +2013,8 @@ export default function App() {
             onViewportRangeChange={(range) => {
               visibleCandleRangeRef.current = range;
             }}
+            deskRules={tradeMemoryState.activeRules}
+            onDeleteDeskRule={handleDeleteDeskRule}
             tutorSlot={
               tutorOpen ? (
                 <SocraticTutorDrawer
@@ -1560,6 +2022,9 @@ export default function App() {
                   docked
                   onClose={() => setTutorOpen(false)}
                   telemetry={liveTelemetrySnapshot}
+                  tradeMemory={liveTradeMemory}
+                  onQueryTradeMemory={handleQueryTradeMemory}
+                  onSaveDeskLesson={handleSaveDeskLesson}
                   tutorModel={tutorModel}
                   messages={tutorMessages}
                   onMessagesChange={setTutorMessages}
@@ -1581,6 +2046,9 @@ export default function App() {
           open={tutorOpen}
           onClose={() => setTutorOpen(false)}
           telemetry={liveTelemetrySnapshot}
+          tradeMemory={liveTradeMemory}
+          onQueryTradeMemory={handleQueryTradeMemory}
+          onSaveDeskLesson={handleSaveDeskLesson}
           tutorModel={tutorModel}
           messages={tutorMessages}
           onMessagesChange={setTutorMessages}

@@ -75,6 +75,7 @@ export interface CraneRadarRow {
   state: CraneState;
   craneScore: number;
   hurst: number;
+  vetoCode: string;
   vetoOrTriggerNote: string;
   playbookRank: PlaybookSetupRank;
 }
@@ -146,6 +147,61 @@ export const CRANE_STATE_PRIORITY: Record<CraneState, number> = {
 };
 
 /**
+ * Maps verbose Gate 0–5 veto strings or armed states to crisp, non-truncating radar table codes.
+ */
+export function formatCompactVetoCode(params: {
+  state: CraneState;
+  vetoedByGate: number | null;
+  vetoReason?: string | null;
+  geometry?: { direction: TradeDirection; netRR: number } | null;
+}): string {
+  if (params.state === 'STRIKE' || params.state === 'ARMED') {
+    if (params.geometry && Number.isFinite(params.geometry.netRR)) {
+      return `${params.geometry.direction} ${params.geometry.netRR.toFixed(1)}R`;
+    }
+    return params.state === 'STRIKE' ? 'STRIKE READY' : 'ARMED';
+  }
+
+  switch (params.vetoedByGate) {
+    case 0:
+      return 'G0: Macro Veto';
+    case 1:
+      return 'G1: Hurst Noise';
+    case 2:
+      return 'G2: Killzone/Gann';
+    case 3:
+      return 'G3: Low Liq';
+    case 4:
+      return 'G4: No MSS';
+    case 5:
+      return 'G5: R:R < 3R';
+    default:
+      break;
+  }
+
+  const lower = (params.vetoReason ?? '').toLowerCase();
+  if (lower.includes('hurst') || lower.includes('random') || lower.includes('noise') || lower.includes('gate 1')) {
+    return 'G1: Hurst Noise';
+  }
+  if (lower.includes('killzone') || lower.includes('gann') || lower.includes('order block') || lower.includes('gate 2')) {
+    return 'G2: Killzone/Gann';
+  }
+  if (lower.includes('liq') || lower.includes('spread') || lower.includes('funding') || lower.includes('oi') || lower.includes('gate 3')) {
+    return 'G3: Low Liq';
+  }
+  if (lower.includes('mss') || lower.includes('fvg') || lower.includes('absorption') || lower.includes('cvd') || lower.includes('gate 4')) {
+    return 'G4: No MSS';
+  }
+  if (lower.includes('r:r') || lower.includes('3r') || lower.includes('3.0r') || lower.includes('geometry') || lower.includes('gate 5')) {
+    return 'G5: R:R < 3R';
+  }
+  if (lower.includes('macro') || lower.includes('gate 0')) {
+    return 'G0: Macro Veto';
+  }
+  return params.state === 'STALKING' ? 'Stalking' : 'Stand Down';
+}
+
+/**
  * Pure comparator & PlaybookSetupRank mapper for Multi-Asset Crane Radar rows.
  * Ranks strictly: STRIKE > ARMED > STALKING > DORMANT, tie-broken by craneScore desc, then symbol asc.
  */
@@ -179,6 +235,13 @@ export function rankCraneRadarItems(
             ? `Gate ${item.vetoedByGate} veto`
             : `H=${item.hurst.toFixed(2)} (${item.hurstRegime.replace(/_/g, ' ').toLowerCase()})`;
 
+    const vetoCode = formatCompactVetoCode({
+      state: item.state,
+      vetoedByGate: item.vetoedByGate,
+      vetoReason: item.vetoReason,
+      geometry: item.geometry,
+    });
+
     const playbookRank: PlaybookSetupRank = {
       id: `${item.symbol}-${item.interval}`,
       rank,
@@ -199,6 +262,7 @@ export function rankCraneRadarItems(
       state: item.state,
       craneScore: item.craneScore,
       hurst: item.hurst,
+      vetoCode,
       vetoOrTriggerNote: triggerNote,
       playbookRank,
     };
@@ -265,30 +329,63 @@ export function buildAuditCardFromResult(
 }
 
 /**
- * Formats a compact deterministic JSON payload for Gemini functionResponse (exact core numbers).
+ * Formats a minimal, token-efficient deterministic JSON payload for Gemini functionResponse
+ * (2-decimal price/RR, 3-decimal Hurst, 1-line vetoReason, zero verbose gate sub-objects).
  */
 export function auditCardToFunctionResponse(card: CraneAuditCardData): Record<string, unknown> {
+  const round2 = (n: number): number => Number(n.toFixed(2));
+  const vetoCode = formatCompactVetoCode({
+    state: card.state,
+    vetoedByGate: card.vetoedByGate,
+    vetoReason: card.vetoReason,
+    geometry: card.geometry,
+  });
+  const compactVeto = card.vetoReason
+    ? card.vetoReason.replace(/\s+/g, ' ').trim().slice(0, 120)
+    : null;
+
   return {
     ok: true,
     symbol: card.symbol,
     interval: card.interval,
     htfInterval: card.htfInterval,
-    currentPrice: card.currentPrice,
+    price: round2(card.currentPrice),
     state: card.state,
-    craneScore: card.craneScore,
-    vetoReason: card.vetoReason,
+    score: card.craneScore,
+    hurst: Number(card.hurst.toFixed(3)),
     vetoedByGate: card.vetoedByGate,
-    hurst: card.hurst,
-    hurstRegime: card.hurstRegime,
-    gate0: card.gate0,
-    gates: {
-      g1: card.gates[1],
-      g2: card.gates[2],
-      g3: card.gates[3],
-      g4: card.gates[4],
-      g5: card.gates[5],
-    },
-    geometry: card.geometry,
+    vetoCode,
+    vetoReason: compactVeto,
+    ...(card.geometry
+      ? {
+          direction: card.geometry.direction,
+          entry: round2(card.geometry.entry),
+          stopLoss: round2(card.geometry.stopLoss),
+          tp1: round2(card.geometry.tp1Poc),
+          netRR: round2(card.geometry.netRR),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Formats a minimal top-5 Crane Radar JSON payload for Gemini functionResponse
+ * ({ rank, symbol, state, score, hurst, vetoCode } only — no verbose gate sub-objects or candle arrays).
+ */
+export function radarToFunctionResponse(radar: CraneRadarTableData): Record<string, unknown> {
+  return {
+    ok: true,
+    interval: radar.interval,
+    htfInterval: radar.htfInterval,
+    scannedCount: radar.scannedCount,
+    top5: radar.rows.slice(0, 5).map((r) => ({
+      rank: r.rank,
+      symbol: r.symbol,
+      state: r.state,
+      score: r.craneScore,
+      hurst: Number(r.hurst.toFixed(3)),
+      vetoCode: r.vetoCode,
+    })),
   };
 }
 
