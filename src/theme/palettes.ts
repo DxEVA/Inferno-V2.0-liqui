@@ -203,6 +203,23 @@ export const LIGHT_CANVAS_PALETTE: CanvasThemePalette = {
   gaugeTrack: '#E2E6ED',
 };
 
+export const DESIGN_RADII = {
+  panel: '10px',
+  control: '6px',
+  chip: '4px',
+} as const;
+
+export const FLOATING_ELEVATION = {
+  dark: {
+    outline: '1px solid oklch(1 0 0 / 0.08)',
+    shadow: '0 1px 2px oklch(0 0 0 / 0.45), 0 12px 32px -8px oklch(0 0 0 / 0.65)',
+  },
+  light: {
+    outline: '1px solid oklch(0 0 0 / 0.08)',
+    shadow: '0 1px 2px oklch(0 0 0 / 0.06), 0 12px 28px -8px oklch(0 0 0 / 0.12)',
+  },
+} as const;
+
 export function getCanvasTheme(theme: ThemeMode): CanvasThemePalette {
   return theme === 'light' ? LIGHT_CANVAS_PALETTE : DARK_CANVAS_PALETTE;
 }

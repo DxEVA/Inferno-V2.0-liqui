@@ -324,7 +324,7 @@ export const FearGreedPanel: React.FC<FearGreedPanelProps> = ({
         {/* Hairline 0–100 Position Track */}
         <div className="relative mt-2 h-1.5 w-full bg-[var(--bg-subtle)]">
           <div
-            className="h-full transition-all duration-300"
+            className="h-full transition-[width] duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]"
             style={{
               width: `${Math.max(2, Math.min(100, activeTradfi.value))}%`,
               backgroundColor: tradfiColor,

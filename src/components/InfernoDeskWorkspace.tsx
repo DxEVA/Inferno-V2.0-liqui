@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Braces, X } from 'lucide-react';
+import { AlertTriangle, Braces, X } from 'lucide-react';
+import { useTickFlash } from '../hooks/useTickFlash';
 import type { BacktestRunResult } from '../quant/backtestEngine';
 import type { AiChartAnnotation } from '../quant/chartAnnotations';
 import type { ExpectedMoveResult } from '../quant/expectedMove';
+import type { CanvasSpotlightLayer } from '../quant/spotlight';
 import type {
   Candle,
   CraneStrikeResult,
@@ -98,6 +100,8 @@ interface InfernoDeskWorkspaceProps {
   expectedMove?: ExpectedMoveResult | null;
   catalysts?: CryptoCatalystItem[];
   catalystsLoading?: boolean;
+  spotlightLayer?: CanvasSpotlightLayer;
+  onSpotlightChange?: (layer: CanvasSpotlightLayer) => void;
   tutorSlot?: React.ReactNode;
 }
 
@@ -237,8 +241,11 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
   expectedMove = null,
   catalysts = [],
   catalystsLoading = false,
+  spotlightLayer = 'NONE',
+  onSpotlightChange,
   tutorSlot,
 }) => {
+  const lastPriceFlash = useTickFlash(currentPrice);
   const [overlays, setOverlays] = useState<InfernoOverlayVisibility>({
     orderBlocks: true,
     volumeProfile: true,
@@ -404,10 +411,10 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
     <section
       aria-label="Inferno Desk Quantitative Execution Workspace"
       data-testid="inferno-desk-workspace"
-      className="flex flex-1 flex-col bg-[var(--bg-app)] px-2.5 py-2.5 sm:px-4 sm:py-3"
+      className="flex flex-1 flex-col bg-[var(--bg-app)] px-3 py-2.5 md:px-4 md:py-3"
     >
       {/* Existing INFERNO V2.0 QUANT ENGINE Control Bar + 3 Overlay Toggles + VP Scope + Spread Precision */}
-      <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto no-scrollbar border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 lg:flex-wrap lg:overflow-visible">
+      <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto no-scrollbar rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 lg:flex-wrap lg:overflow-visible">
         <div className="flex shrink-0 flex-nowrap items-center gap-2 lg:flex-wrap">
           <span className="whitespace-nowrap text-[10.5px] font-semibold tracking-[0.11em] text-[var(--accent-macro)]">
             INFERNO V2.0 QUANT ENGINE
@@ -627,7 +634,11 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
           <span className="h-3 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
           <span className="text-[var(--text-muted)]">
             LAST{' '}
-            <span className="text-[var(--text-primary)]" data-testid="inferno-last-price">
+            <span
+              key={lastPriceFlash.pulseKey}
+              className={`num-tabular text-[var(--text-primary)] ${lastPriceFlash.flashClassName}`}
+              data-testid="inferno-last-price"
+            >
               {formatCryptoPrice(currentPrice)}
             </span>
           </span>
@@ -670,6 +681,16 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
         >
           {craneStrike.gates.map((g) => {
             const isSelected = selectedGateIndex === g.gate;
+            const gateSpotlight: CanvasSpotlightLayer =
+              g.gate === 2
+                ? 'OB_FVG'
+                : g.gate === 4
+                  ? 'CVD_MSS'
+                  : g.gate === 5
+                    ? 'RISK_EM'
+                    : 'NONE';
+            const isSpotlighted =
+              gateSpotlight !== 'NONE' && spotlightLayer === gateSpotlight;
             return (
               <button
                 key={g.gate}
@@ -677,11 +698,25 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
                 onClick={() =>
                   setSelectedGateIndex((prev) => (prev === g.gate ? null : g.gate))
                 }
+                onMouseEnter={() => {
+                  if (gateSpotlight !== 'NONE') onSpotlightChange?.(gateSpotlight);
+                }}
+                onMouseLeave={() => {
+                  if (gateSpotlight !== 'NONE') onSpotlightChange?.('NONE');
+                }}
+                onFocus={() => {
+                  if (gateSpotlight !== 'NONE') onSpotlightChange?.(gateSpotlight);
+                }}
+                onBlur={() => {
+                  if (gateSpotlight !== 'NONE') onSpotlightChange?.('NONE');
+                }}
                 aria-expanded={isSelected}
+                title={`GATE ${g.gate} · ${g.name}: ${g.reason}`}
                 data-testid={`inferno-gate-${g.gate}`}
-                className={`flex min-w-[138px] shrink-0 cursor-pointer flex-col justify-between border bg-[var(--bg-surface)] px-3 py-2 text-left transition-colors lg:min-w-0 ${
-                  isSelected
-                    ? 'border-[var(--accent-macro)]/70 bg-[var(--bg-elevated)]'
+                data-spotlight-trigger={gateSpotlight !== 'NONE' ? gateSpotlight : undefined}
+                className={`flex min-w-[138px] shrink-0 cursor-pointer flex-col justify-between rounded-[var(--radius-control)] border bg-[var(--bg-surface)] px-3 py-2 text-left transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] lg:min-w-0 ${
+                  isSelected || isSpotlighted
+                    ? 'border-[var(--accent-macro)]/75 bg-[var(--bg-elevated)]'
                     : 'border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
                 }`}
               >
@@ -690,7 +725,7 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
                     GATE {g.gate}
                   </span>
                   <span
-                    className={`border px-1.5 py-px font-mono text-[10px] tabular-nums ${gateBadgeStyle(g.status)}`}
+                    className={`num-tabular rounded-[var(--radius-chip)] border px-1.5 py-px font-mono text-[10px] ${gateBadgeStyle(g.status)}`}
                   >
                     {g.status}
                   </span>
@@ -702,7 +737,7 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
             );
           })}
 
-          <div className="flex min-w-[172px] shrink-0 items-center justify-between gap-2 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 lg:min-w-0">
+          <div className="flex min-w-[172px] shrink-0 items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 lg:min-w-0">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 truncate font-mono text-[10px] tracking-[0.04em] text-[var(--text-muted)] tabular-nums">
                 <span data-testid="inferno-crane-score">
@@ -774,9 +809,12 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
               {selectedGate.gate === 5 && expectedMove?.tp1Outside1dEm && (
                 <span
                   data-testid="gate5-em-warning"
-                  className="ml-1 border border-[var(--accent-macro)]/45 bg-[var(--bg-app)] px-1.5 py-px font-mono text-[9.5px] text-[var(--accent-macro)]"
+                  className="ml-1 inline-flex items-center gap-1 rounded-[var(--radius-chip)] border border-[var(--accent-macro)]/45 bg-[var(--bg-app)] px-1.5 py-px font-mono text-[9.5px] text-[var(--accent-macro)]"
                 >
-                  ⚠ TP1 {expectedMove.tp1EmMultiple ? `${expectedMove.tp1EmMultiple.toFixed(1)}x` : '>1.0x'} outside 1D EM (±{expectedMove.em1dPct.toFixed(1)}%)
+                  <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>
+                    TP1 {expectedMove.tp1EmMultiple ? `${expectedMove.tp1EmMultiple.toFixed(1)}x` : '>1.0x'} outside 1D EM (±{expectedMove.em1dPct.toFixed(1)}%)
+                  </span>
                 </span>
               )}
             </div>
@@ -848,6 +886,7 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
             g5PreviewHovered={g5PreviewHovered}
             backtestTrades={plottedBacktestTrades}
             pinnedRebalance={pinnedRebalance}
+            spotlightLayer={spotlightLayer}
             onViewportRangeChange={onViewportRangeChange}
           />
         </div>

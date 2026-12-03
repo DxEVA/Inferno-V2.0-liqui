@@ -176,6 +176,7 @@ import {
   fetchSentimentSnapshot,
   type SentimentApiResponse,
 } from './utils/sentimentModel';
+import type { CanvasSpotlightLayer } from './quant/spotlight';
 import {
   installSessionErrorCollector,
   runFullSystemAudit,
@@ -196,6 +197,12 @@ export default function App() {
   // Tri-lens navigation state (defaults to GLOBAL FLOW so Lens 1 stays primary on load)
   const [activeLens, setActiveLens] = useState<TerminalLens>('global-flow');
   const [tutorOpen, setTutorOpen] = useState<boolean>(false);
+  const [spotlightLayer, setSpotlightLayer] = useState<CanvasSpotlightLayer>('NONE');
+
+  // Clear canvas spotlight when switching lenses
+  useEffect(() => {
+    setSpotlightLayer('NONE');
+  }, [activeLens]);
 
   // Install lightweight global session error collector once for System Diagnostics Suite D
   useEffect(() => {
@@ -2015,6 +2022,8 @@ export default function App() {
             }}
             deskRules={tradeMemoryState.activeRules}
             onDeleteDeskRule={handleDeleteDeskRule}
+            spotlightLayer={spotlightLayer}
+            onSpotlightChange={setSpotlightLayer}
             tutorSlot={
               tutorOpen ? (
                 <SocraticTutorDrawer
@@ -2033,6 +2042,7 @@ export default function App() {
                   serverConfigured={tutorServerConfigured}
                   onExecuteChartTools={handleExecuteChartTools}
                   onLoadSymbolOnDesk={handleLoadSymbolFromTutor}
+                  onSpotlightChange={setSpotlightLayer}
                 />
               ) : undefined
             }
@@ -2057,6 +2067,7 @@ export default function App() {
           serverConfigured={tutorServerConfigured}
           onExecuteChartTools={handleExecuteChartTools}
           onLoadSymbolOnDesk={handleLoadSymbolFromTutor}
+          onSpotlightChange={setSpotlightLayer}
         />
       )}
 

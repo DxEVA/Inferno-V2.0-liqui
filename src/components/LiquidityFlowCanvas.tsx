@@ -6,7 +6,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { X } from 'lucide-react';
+import { X, Zap } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import { getCanvasTheme, type ThemeMode } from '../theme/palettes';
 import type {
@@ -30,6 +30,8 @@ import {
   computeWallAbsorptionAlpha,
   createParticlePool,
   evalParticlePosition,
+  formatCompactMobilePrice,
+  FUNDING_POLE_PILLAR_IDS,
   isPathHighlighted,
   PARTICLE_POOL_SIZE,
   RIGHT_POLE_PILLAR_IDS,
@@ -122,8 +124,6 @@ export const LiquidityFlowCanvas = forwardRef<
     });
     const [hoveredAnchor, setHoveredAnchor] = useState<PillarId | null>(null);
 
-    const isCompactMobile = stageSize.width < 640;
-
     const pillarMap = useMemo(() => {
       const map = {} as Record<PillarId, PillarData>;
       for (const p of pillars) {
@@ -152,6 +152,8 @@ export const LiquidityFlowCanvas = forwardRef<
       () => computeStageLayout(stageSize.width, stageSize.height),
       [stageSize.width, stageSize.height]
     );
+
+    const isVertical = layout.isVertical;
 
     const flowPaths: FlowPathSpec[] = useMemo(
       () => buildFlowPaths(layout, zScoreMap),
@@ -193,7 +195,12 @@ export const LiquidityFlowCanvas = forwardRef<
           for (let i = 0; i < count; i++) {
             const t = direction === 1 ? 0.008 + (i / count) * 0.04 : 0.992 - (i / count) * 0.04;
             const laneOffset = (i % 2 === 0 ? 1 : -1) * (4 + ((i * 3.1) % 14));
-            const startPos = evalParticlePosition(path.curve, t, laneOffset);
+            const startPos = evalParticlePosition(
+              path.curve,
+              t,
+              laneOffset,
+              layoutRef.current.isVertical
+            );
             const trail = Array.from({ length: TRAIL_POINT_COUNT }, () => ({
               x: startPos.x,
               y: startPos.y,
@@ -253,7 +260,12 @@ export const LiquidityFlowCanvas = forwardRef<
           const maxLane = isWhale ? 8 : 16;
           const laneOffset = ((seq % 2 === 0 ? 1 : -1) * ((seq * 7) % maxLane));
           const startT = direction === 1 ? 0.01 : 0.99;
-          const startPos = evalParticlePosition(path.curve, startT, laneOffset);
+          const startPos = evalParticlePosition(
+            path.curve,
+            startT,
+            laneOffset,
+            layoutRef.current.isVertical
+          );
           const trailLength = isWhale ? WHALE_TRAIL_POINT_COUNT : TRAIL_POINT_COUNT;
           const trail = Array.from({ length: trailLength }, () => ({
             x: startPos.x,
@@ -286,18 +298,35 @@ export const LiquidityFlowCanvas = forwardRef<
           if (path.side === 'core-to-right' && direction === -1) {
             const anchorMeta = layoutRef.current.anchors[path.targetId];
             if (anchorMeta) {
-              const clampedY = Math.max(
-                anchorMeta.barTop + 4,
-                Math.min(anchorMeta.barBottom - 4, startPos.y)
-              );
-              impulsesRef.current.push({
-                pillarId: path.targetId,
-                y: clampedY,
-                createdAt: performance.now(),
-                intensity: isWhale ? 1.0 : Math.min(0.88, 0.48 + radius / 10),
-                tone: 'outflow',
-                isWhale,
-              });
+              if (layoutRef.current.isVertical) {
+                const halfBar = (anchorMeta.barWidth ?? 32) / 2 - 2;
+                const clampedX = Math.max(
+                  anchorMeta.x - halfBar,
+                  Math.min(anchorMeta.x + halfBar, startPos.x)
+                );
+                impulsesRef.current.push({
+                  pillarId: path.targetId,
+                  x: clampedX,
+                  y: anchorMeta.topAnchorY ?? anchorMeta.barTop,
+                  createdAt: performance.now(),
+                  intensity: isWhale ? 1.0 : Math.min(0.88, 0.48 + radius / 10),
+                  tone: 'outflow',
+                  isWhale,
+                });
+              } else {
+                const clampedY = Math.max(
+                  anchorMeta.barTop + 4,
+                  Math.min(anchorMeta.barBottom - 4, startPos.y)
+                );
+                impulsesRef.current.push({
+                  pillarId: path.targetId,
+                  y: clampedY,
+                  createdAt: performance.now(),
+                  intensity: isWhale ? 1.0 : Math.min(0.88, 0.48 + radius / 10),
+                  tone: 'outflow',
+                  isWhale,
+                });
+              }
               if (impulsesRef.current.length > 72) {
                 impulsesRef.current.splice(0, impulsesRef.current.length - 72);
               }
@@ -362,8 +391,9 @@ export const LiquidityFlowCanvas = forwardRef<
     // Rebalance ambient particle speeds & path distribution smoothly when Z-scores or surge changes
     useEffect(() => {
       const currentPaths = pathsRef.current;
+      const verticalMode = layoutRef.current.isVertical;
       if (particlesRef.current.length !== PARTICLE_POOL_SIZE) {
-        particlesRef.current = createParticlePool(currentPaths, surgeEnabled);
+        particlesRef.current = createParticlePool(currentPaths, surgeEnabled, 42071, verticalMode);
         return;
       }
 
@@ -381,7 +411,12 @@ export const LiquidityFlowCanvas = forwardRef<
           const ratio = 0.78 + ((cursor * 37) % 100) / 225;
           if (p.pathIndex !== pathIdx) {
             p.pathIndex = pathIdx;
-            const pos = evalParticlePosition(currentPaths[pathIdx].curve, p.t, p.laneOffset);
+            const pos = evalParticlePosition(
+              currentPaths[pathIdx].curve,
+              p.t,
+              p.laneOffset,
+              verticalMode
+            );
             for (let k = 0; k < p.trail.length; k++) {
               p.trail[k] = { x: pos.x, y: pos.y };
             }
@@ -391,6 +426,31 @@ export const LiquidityFlowCanvas = forwardRef<
       }
     }, [zScoreMap, surgeEnabled]);
 
+    // Re-seed particle trails cleanly when stage dimensions or orientation flip across 640px
+    useEffect(() => {
+      const currentPaths = pathsRef.current;
+      const verticalMode = layout.isVertical;
+      for (let i = 0; i < particlesRef.current.length; i++) {
+        const p = particlesRef.current[i];
+        const path = currentPaths[p.pathIndex];
+        if (!path) continue;
+        for (let k = 0; k < p.trail.length; k++) {
+          const sampleT = Math.max(0, p.t - k * 0.012);
+          p.trail[k] = evalParticlePosition(path.curve, sampleT, p.laneOffset, verticalMode);
+        }
+      }
+      for (let i = 0; i < orderParticlesRef.current.length; i++) {
+        const op = orderParticlesRef.current[i];
+        const path = currentPaths[op.pathIndex];
+        if (!path) continue;
+        const pos = evalParticlePosition(path.curve, op.t, op.laneOffset, verticalMode);
+        for (let k = 0; k < op.trail.length; k++) {
+          op.trail[k] = { x: pos.x, y: pos.y };
+        }
+      }
+      impulsesRef.current.length = 0;
+    }, [layout.isVertical, layout.width, layout.height]);
+
     // Main 60fps HiDPI canvas animation loop
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -399,7 +459,12 @@ export const LiquidityFlowCanvas = forwardRef<
       if (!ctx) return;
 
       if (particlesRef.current.length !== PARTICLE_POOL_SIZE) {
-        particlesRef.current = createParticlePool(pathsRef.current, surgeRef.current);
+        particlesRef.current = createParticlePool(
+          pathsRef.current,
+          surgeRef.current,
+          42071,
+          layoutRef.current.isVertical
+        );
       }
 
       const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -422,11 +487,14 @@ export const LiquidityFlowCanvas = forwardRef<
         lastTime = now;
 
         const currentLayout = layoutRef.current;
+        const verticalMode = currentLayout.isVertical;
+        const radiusScale = verticalMode ? 0.8 : 1.0;
         const currentPaths = pathsRef.current;
         const currentFlowModes = flowModeMapRef.current;
         const activeFocus = selectedRef.current ?? hoveredRef.current;
         const trailMult = TRAIL_ALPHA_MULTIPLIER[contrastRef.current];
         const reducedMotion = reducedMotionQuery.matches;
+        const motionScale = reducedMotion ? 0.15 : 1.0;
         const palette = getCanvasTheme(themeRef.current);
         const isLight = palette.mode === 'light';
         const inflowRgb = hexToRgb(palette.inflow);
@@ -439,7 +507,7 @@ export const LiquidityFlowCanvas = forwardRef<
         ctx.fillStyle = palette.bgApp;
         ctx.fillRect(0, 0, currentLayout.width, currentLayout.height);
 
-        // 1. Ultra-faint 1px cubic Bezier guide curves (2 Left -> Core, 4 Core -> Right)
+        // 1. Ultra-faint 1px cubic Bezier guide curves (2 Funding -> Core, 4 Core -> Destinations)
         for (let i = 0; i < currentPaths.length; i++) {
           const path = currentPaths[i];
           const highlighted = isPathHighlighted(path, activeFocus);
@@ -469,7 +537,9 @@ export const LiquidityFlowCanvas = forwardRef<
           }
           ctx.stroke();
 
-          if (path.side === 'left-to-core') {
+          // On desktop horizontal topology, mark the Left Pole departure point with a 2px dot;
+          // on vertical mobile, the 36px x 2.5px horizontal status bar serves as the crisp origin.
+          if (path.side === 'left-to-core' && !verticalMode) {
             ctx.fillStyle = highlighted
               ? `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.55)`
               : palette.canvasGuideStrong;
@@ -518,38 +588,53 @@ export const LiquidityFlowCanvas = forwardRef<
           // Macro Ambient pillars run calm low-opacity ambient Z-score particles honestly.
           const modeOpacity = pillarMode === 'MACRO_AMBIENT' ? 0.42 : 0.24;
 
-          if (!reducedMotion) {
-            p.t += p.speed * dtSec;
-          }
+          p.t += p.speed * dtSec * motionScale;
 
           if (p.t >= 1) {
             if (path.side === 'core-to-right' && pillarMode === 'MACRO_AMBIENT') {
-              const impactPos = evalParticlePosition(path.curve, 1, p.laneOffset);
+              const impactPos = evalParticlePosition(path.curve, 1, p.laneOffset, verticalMode);
               const anchorMeta = currentLayout.anchors[path.targetId];
-              const clampedY = Math.max(
-                anchorMeta.barTop + 4,
-                Math.min(anchorMeta.barBottom - 4, impactPos.y)
-              );
-              impulses.push({
-                pillarId: path.targetId,
-                y: clampedY,
-                createdAt: now,
-                intensity: 0.32,
-                tone: path.tone,
-                isWhale: false,
-              });
+              if (verticalMode) {
+                const halfBar = (anchorMeta.barWidth ?? 32) / 2 - 2;
+                const clampedX = Math.max(
+                  anchorMeta.x - halfBar,
+                  Math.min(anchorMeta.x + halfBar, impactPos.x)
+                );
+                impulses.push({
+                  pillarId: path.targetId,
+                  x: clampedX,
+                  y: anchorMeta.topAnchorY ?? anchorMeta.barTop,
+                  createdAt: now,
+                  intensity: 0.32,
+                  tone: path.tone,
+                  isWhale: false,
+                });
+              } else {
+                const clampedY = Math.max(
+                  anchorMeta.barTop + 4,
+                  Math.min(anchorMeta.barBottom - 4, impactPos.y)
+                );
+                impulses.push({
+                  pillarId: path.targetId,
+                  y: clampedY,
+                  createdAt: now,
+                  intensity: 0.32,
+                  tone: path.tone,
+                  isWhale: false,
+                });
+              }
               if (impulses.length > 72) {
                 impulses.splice(0, impulses.length - 72);
               }
             }
 
             p.t = p.t - Math.floor(p.t);
-            const startPos = evalParticlePosition(path.curve, p.t, p.laneOffset);
+            const startPos = evalParticlePosition(path.curve, p.t, p.laneOffset, verticalMode);
             for (let k = 0; k < TRAIL_POINT_COUNT; k++) {
               p.trail[k] = { x: startPos.x, y: startPos.y };
             }
-          } else if (!reducedMotion) {
-            const headPos = evalParticlePosition(path.curve, p.t, p.laneOffset);
+          } else {
+            const headPos = evalParticlePosition(path.curve, p.t, p.laneOffset, verticalMode);
             for (let k = TRAIL_POINT_COUNT - 1; k > 0; k--) {
               p.trail[k] = p.trail[k - 1];
             }
@@ -559,7 +644,7 @@ export const LiquidityFlowCanvas = forwardRef<
           const highlighted = isPathHighlighted(path, activeFocus);
           const focusScale = activeFocus ? (highlighted ? 1.0 : 0.14) : 1.0;
           const rgb = path.tone === 'inflow' ? inflowRgb : outflowRgb;
-          const ambientRadius = Math.min(2.4, p.radius * 0.72);
+          const ambientRadius = Math.min(2.4, p.radius * 0.72) * radiusScale;
 
           const edgeFade =
             p.t < 0.06 ? p.t / 0.06 : p.t > 0.96 ? Math.max(0.25, (1 - p.t) / 0.04) : 1;
@@ -570,7 +655,7 @@ export const LiquidityFlowCanvas = forwardRef<
             const b = p.trail[k - 1];
             const progress = 1 - k / TRAIL_POINT_COUNT;
             const segAlpha = Math.min(0.65, baseAlpha * progress * progress * 0.65 * trailMult);
-            const segWidth = Math.max(0.65, ambientRadius * 1.1 * progress);
+            const segWidth = Math.max(0.55, ambientRadius * 1.1 * progress);
 
             ctx.beginPath();
             ctx.moveTo(a.x, a.y);
@@ -596,30 +681,45 @@ export const LiquidityFlowCanvas = forwardRef<
           const path = currentPaths[op.pathIndex];
           if (!path) continue;
 
-          if (!reducedMotion) {
-            op.t += op.direction * op.speed * dtSec;
-          }
+          op.t += op.direction * op.speed * dtSec * motionScale;
 
           const reachedEnd =
             (op.direction === 1 && op.t >= 1) || (op.direction === -1 && op.t <= 0);
 
           if (reachedEnd) {
-            // Right Pole BUY arrival impacts the 3px absorption wall edge (with sharp shockwave for whales)
+            // Destination BUY arrival impacts the absorption edge (with sharp shockwave for whales)
             if (path.side === 'core-to-right' && op.direction === 1) {
-              const impactPos = evalParticlePosition(path.curve, 1, op.laneOffset);
+              const impactPos = evalParticlePosition(path.curve, 1, op.laneOffset, verticalMode);
               const anchorMeta = currentLayout.anchors[path.targetId];
-              const clampedY = Math.max(
-                anchorMeta.barTop + 4,
-                Math.min(anchorMeta.barBottom - 4, impactPos.y)
-              );
-              impulses.push({
-                pillarId: path.targetId,
-                y: clampedY,
-                createdAt: now,
-                intensity: op.isWhale ? 1.0 : Math.min(0.95, 0.55 + op.radius / 9),
-                tone: op.tone,
-                isWhale: op.isWhale,
-              });
+              if (verticalMode) {
+                const halfBar = (anchorMeta.barWidth ?? 32) / 2 - 2;
+                const clampedX = Math.max(
+                  anchorMeta.x - halfBar,
+                  Math.min(anchorMeta.x + halfBar, impactPos.x)
+                );
+                impulses.push({
+                  pillarId: path.targetId,
+                  x: clampedX,
+                  y: anchorMeta.topAnchorY ?? anchorMeta.barTop,
+                  createdAt: now,
+                  intensity: op.isWhale ? 1.0 : Math.min(0.95, 0.55 + op.radius / 9),
+                  tone: op.tone,
+                  isWhale: op.isWhale,
+                });
+              } else {
+                const clampedY = Math.max(
+                  anchorMeta.barTop + 4,
+                  Math.min(anchorMeta.barBottom - 4, impactPos.y)
+                );
+                impulses.push({
+                  pillarId: path.targetId,
+                  y: clampedY,
+                  createdAt: now,
+                  intensity: op.isWhale ? 1.0 : Math.min(0.95, 0.55 + op.radius / 9),
+                  tone: op.tone,
+                  isWhale: op.isWhale,
+                });
+              }
               if (impulses.length > 72) {
                 impulses.splice(0, impulses.length - 72);
               }
@@ -627,18 +727,17 @@ export const LiquidityFlowCanvas = forwardRef<
             continue;
           }
 
-          if (!reducedMotion) {
-            const headPos = evalParticlePosition(path.curve, op.t, op.laneOffset);
-            for (let k = op.trailLength - 1; k > 0; k--) {
-              op.trail[k] = op.trail[k - 1];
-            }
-            op.trail[0] = headPos;
+          const headPos = evalParticlePosition(path.curve, op.t, op.laneOffset, verticalMode);
+          for (let k = op.trailLength - 1; k > 0; k--) {
+            op.trail[k] = op.trail[k - 1];
           }
+          op.trail[0] = headPos;
 
           const highlighted = isPathHighlighted(path, activeFocus);
           const focusScale = activeFocus ? (highlighted ? 1.0 : 0.18) : 1.0;
           const rgb = op.tone === 'inflow' ? inflowRgb : outflowRgb;
           const baseAlpha = op.headAlpha * focusScale;
+          const drawRadius = op.radius * radiusScale;
 
           // 6-point tail (retail/institutional) or 10-point luminous comet tail (whale/block print)
           for (let k = op.trailLength - 1; k >= 1; k--) {
@@ -651,8 +750,8 @@ export const LiquidityFlowCanvas = forwardRef<
               baseAlpha * progress * progress * tailWeight * trailMult
             );
             const segWidth = Math.max(
-              0.8,
-              op.radius * (op.isWhale ? 1.38 : 1.2) * progress
+              0.65,
+              drawRadius * (op.isWhale ? 1.38 : 1.2) * progress
             );
 
             ctx.beginPath();
@@ -669,12 +768,12 @@ export const LiquidityFlowCanvas = forwardRef<
           // Oversized whale/block comet outer corona ring
           if (op.isWhale) {
             ctx.beginPath();
-            ctx.arc(head.x, head.y, op.radius * 1.55, 0, Math.PI * 2);
+            ctx.arc(head.x, head.y, drawRadius * 1.55, 0, Math.PI * 2);
             ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(baseAlpha * 0.22).toFixed(3)})`;
             ctx.fill();
 
             ctx.beginPath();
-            ctx.arc(head.x, head.y, op.radius * 1.15, 0, Math.PI * 2);
+            ctx.arc(head.x, head.y, drawRadius * 1.15, 0, Math.PI * 2);
             ctx.strokeStyle = `rgba(${highlightRgb[0]}, ${highlightRgb[1]}, ${highlightRgb[2]}, ${(baseAlpha * 0.45).toFixed(3)})`;
             ctx.lineWidth = 1;
             ctx.stroke();
@@ -682,14 +781,14 @@ export const LiquidityFlowCanvas = forwardRef<
 
           // Primary order-sized particle head
           ctx.beginPath();
-          ctx.arc(head.x, head.y, op.radius, 0, Math.PI * 2);
+          ctx.arc(head.x, head.y, drawRadius, 0, Math.PI * 2);
           ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${Math.min(1, baseAlpha).toFixed(3)})`;
           ctx.fill();
 
           // White-hot inner core for institutional & whale comets
           if (op.radius >= 2.6 || op.isWhale) {
             ctx.beginPath();
-            ctx.arc(head.x, head.y, op.radius * (op.isWhale ? 0.48 : 0.38), 0, Math.PI * 2);
+            ctx.arc(head.x, head.y, drawRadius * (op.isWhale ? 0.48 : 0.38), 0, Math.PI * 2);
             ctx.fillStyle = `rgba(${highlightRgb[0]}, ${highlightRgb[1]}, ${highlightRgb[2]}, ${(baseAlpha * (op.isWhale ? 0.94 : 0.8)).toFixed(3)})`;
             ctx.fill();
           }
@@ -698,7 +797,7 @@ export const LiquidityFlowCanvas = forwardRef<
         }
         orders.length = orderWrite;
 
-        // 4. Right Pole 3px vertical absorption edges (4 pillars) + localized glow & whale shockwaves
+        // 4. Absorption edges + localized glow & whale shockwaves
         let writeIdx = 0;
         for (let i = 0; i < impulses.length; i++) {
           const duration = impulses[i].isWhale
@@ -710,90 +809,205 @@ export const LiquidityFlowCanvas = forwardRef<
         }
         impulses.length = writeIdx;
 
-        for (const rId of RIGHT_POLE_PILLAR_IDS) {
-          const anchor = currentLayout.anchors[rId];
-          const barH = anchor.barBottom - anchor.barTop;
-          const pillarZ =
-            currentPaths.find((fp) => fp.targetId === rId)?.zScore ?? 1;
-          const rgb = pillarZ >= 0 ? inflowRgb : outflowRgb;
-          const isFocused =
-            !activeFocus || activeFocus === rId || activeFocus === 'net-liquidity-core';
+        if (verticalMode) {
+          // 4a. Top Funding anchors: crisp 36px x 2.5px horizontal emerald/coral status bars
+          for (const fId of FUNDING_POLE_PILLAR_IDS) {
+            const anchor = currentLayout.anchors[fId];
+            const barW = anchor.barWidth ?? 36;
+            const barH = 2.5;
+            const barX = anchor.x - barW / 2;
+            const barY = (anchor.bottomAnchorY ?? anchor.barTop) - barH / 2;
+            const pillarZ = currentPaths.find((fp) => fp.sourceId === fId)?.zScore ?? 0;
+            const rgb = pillarZ >= 0 ? inflowRgb : outflowRgb;
+            const isFocused =
+              !activeFocus || activeFocus === fId || activeFocus === 'net-liquidity-core';
 
-          // Base 3px crisp vertical edge
-          ctx.fillStyle = isFocused
-            ? `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${isLight ? '0.45' : '0.34'})`
-            : isLight
-              ? 'rgba(203, 213, 225, 0.7)'
-              : 'rgba(29, 32, 40, 0.7)';
-          ctx.fillRect(anchor.x, anchor.barTop, 3, barH);
+            ctx.fillStyle = isFocused
+              ? `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${isLight ? '0.62' : '0.52'})`
+              : isLight
+                ? 'rgba(203, 213, 225, 0.7)'
+                : 'rgba(29, 32, 40, 0.7)';
+            ctx.fillRect(barX, barY, barW, barH);
+          }
 
-          for (let i = 0; i < impulses.length; i++) {
-            const imp = impulses[i];
-            if (imp.pillarId !== rId) continue;
-            const duration = imp.isWhale
-              ? WHALE_SHOCKWAVE_DURATION_MS
-              : WALL_ABSORPTION_DURATION_MS;
-            const elapsed = now - imp.createdAt;
-            const decay = computeWallAbsorptionAlpha(elapsed, duration);
-            if (decay <= 0.01) continue;
+          // 4b. Bottom Destination pillars: crisp 32px x 2.5px horizontal bars + upward glow/shockwave
+          for (const rId of RIGHT_POLE_PILLAR_IDS) {
+            const anchor = currentLayout.anchors[rId];
+            const barW = anchor.barWidth ?? 32;
+            const barH = 2.5;
+            const barX = anchor.x - barW / 2;
+            const barCenterY = anchor.topAnchorY ?? anchor.barTop;
+            const barY = barCenterY - barH / 2;
+            const pillarZ = currentPaths.find((fp) => fp.targetId === rId)?.zScore ?? 1;
+            const rgb = pillarZ >= 0 ? inflowRgb : outflowRgb;
+            const isFocused =
+              !activeFocus || activeFocus === rId || activeFocus === 'net-liquidity-core';
 
-            const impRgb = imp.tone === 'inflow' ? inflowRgb : outflowRgb;
-            const alpha = Math.min(0.98, decay * imp.intensity * (isFocused ? 1 : 0.25));
+            ctx.fillStyle = isFocused
+              ? `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${isLight ? '0.55' : '0.45'})`
+              : isLight
+                ? 'rgba(203, 213, 225, 0.7)'
+                : 'rgba(29, 32, 40, 0.7)';
+            ctx.fillRect(barX, barY, barW, barH);
 
-            // Vertical illumination along the 3px wall edge
-            const spreadH = imp.isWhale ? 34 : 22;
-            const barGrad = ctx.createLinearGradient(0, imp.y - spreadH, 0, imp.y + spreadH);
-            barGrad.addColorStop(0, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
-            barGrad.addColorStop(
-              0.5,
-              `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${alpha.toFixed(3)})`
-            );
-            barGrad.addColorStop(1, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
-            ctx.fillStyle = barGrad;
+            for (let i = 0; i < impulses.length; i++) {
+              const imp = impulses[i];
+              if (imp.pillarId !== rId) continue;
+              const duration = imp.isWhale
+                ? WHALE_SHOCKWAVE_DURATION_MS
+                : WALL_ABSORPTION_DURATION_MS;
+              const elapsed = now - imp.createdAt;
+              const decay = computeWallAbsorptionAlpha(elapsed, duration);
+              if (decay <= 0.01) continue;
+
+              const impRgb = imp.tone === 'inflow' ? inflowRgb : outflowRgb;
+              const alpha = Math.min(0.98, decay * imp.intensity * (isFocused ? 1 : 0.25));
+              const impX = imp.x ?? anchor.x;
+
+              // Horizontal illumination along the 32px status bar
+              const spreadW = imp.isWhale ? 22 : 14;
+              const barGrad = ctx.createLinearGradient(impX - spreadW, 0, impX + spreadW, 0);
+              barGrad.addColorStop(0, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
+              barGrad.addColorStop(
+                0.5,
+                `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${alpha.toFixed(3)})`
+              );
+              barGrad.addColorStop(1, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
+              ctx.fillStyle = barGrad;
+              ctx.fillRect(barX, barY, barW, barH);
+
+              // Localized upward bloom + whale shockwave ring clipped cleanly above destination bar
+              ctx.save();
+              const clipHalfW = imp.isWhale ? 38 : 24;
+              const clipUp = imp.isWhale ? 42 : 24;
+              ctx.beginPath();
+              ctx.rect(anchor.x - clipHalfW, barCenterY - clipUp, clipHalfW * 2, clipUp + 5);
+              ctx.clip();
+
+              const bloomRadius = imp.isWhale ? 28 : 16;
+              const radial = ctx.createRadialGradient(
+                impX,
+                barCenterY,
+                0.5,
+                impX,
+                barCenterY,
+                bloomRadius
+              );
+              radial.addColorStop(
+                0,
+                `rgba(${highlightRgb[0]}, ${highlightRgb[1]}, ${highlightRgb[2]}, ${(alpha * (imp.isWhale ? 0.78 : 0.55)).toFixed(3)})`
+              );
+              radial.addColorStop(
+                0.35,
+                `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${(alpha * (imp.isWhale ? 0.56 : 0.4)).toFixed(3)})`
+              );
+              radial.addColorStop(1, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
+
+              ctx.fillStyle = radial;
+              ctx.beginPath();
+              ctx.arc(impX, barCenterY, bloomRadius, 0, Math.PI * 2);
+              ctx.fill();
+
+              if (imp.isWhale) {
+                const progress = Math.min(1, Math.max(0, elapsed / duration));
+                const ringRadius = 5 + progress * 30;
+                ctx.beginPath();
+                ctx.arc(impX, barCenterY, ringRadius, 0, Math.PI * 2);
+                ctx.strokeStyle = `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${(alpha * 0.85).toFixed(3)})`;
+                ctx.lineWidth = 1.4;
+                ctx.stroke();
+              }
+
+              ctx.restore();
+            }
+          }
+        } else {
+          // Desktop/Tablet (>= 640px): Right Pole 3px vertical absorption edges (untouched)
+          for (const rId of RIGHT_POLE_PILLAR_IDS) {
+            const anchor = currentLayout.anchors[rId];
+            const barH = anchor.barBottom - anchor.barTop;
+            const pillarZ =
+              currentPaths.find((fp) => fp.targetId === rId)?.zScore ?? 1;
+            const rgb = pillarZ >= 0 ? inflowRgb : outflowRgb;
+            const isFocused =
+              !activeFocus || activeFocus === rId || activeFocus === 'net-liquidity-core';
+
+            // Base 3px crisp vertical edge
+            ctx.fillStyle = isFocused
+              ? `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${isLight ? '0.45' : '0.34'})`
+              : isLight
+                ? 'rgba(203, 213, 225, 0.7)'
+                : 'rgba(29, 32, 40, 0.7)';
             ctx.fillRect(anchor.x, anchor.barTop, 3, barH);
 
-            // Localized absorption bloom + sharper expanding radial shockwave for whale impacts
-            ctx.save();
-            const clipW = imp.isWhale ? 56 : 29;
-            ctx.beginPath();
-            ctx.rect(anchor.x - (clipW - 5), anchor.barTop - 16, clipW, barH + 32);
-            ctx.clip();
+            for (let i = 0; i < impulses.length; i++) {
+              const imp = impulses[i];
+              if (imp.pillarId !== rId) continue;
+              const duration = imp.isWhale
+                ? WHALE_SHOCKWAVE_DURATION_MS
+                : WALL_ABSORPTION_DURATION_MS;
+              const elapsed = now - imp.createdAt;
+              const decay = computeWallAbsorptionAlpha(elapsed, duration);
+              if (decay <= 0.01) continue;
 
-            const bloomRadius = imp.isWhale ? 34 : 20;
-            const radial = ctx.createRadialGradient(
-              anchor.x + 1,
-              imp.y,
-              0.5,
-              anchor.x + 1,
-              imp.y,
-              bloomRadius
-            );
-            radial.addColorStop(
-              0,
-              `rgba(${highlightRgb[0]}, ${highlightRgb[1]}, ${highlightRgb[2]}, ${(alpha * (imp.isWhale ? 0.78 : 0.55)).toFixed(3)})`
-            );
-            radial.addColorStop(
-              0.35,
-              `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${(alpha * (imp.isWhale ? 0.56 : 0.4)).toFixed(3)})`
-            );
-            radial.addColorStop(1, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
+              const impRgb = imp.tone === 'inflow' ? inflowRgb : outflowRgb;
+              const alpha = Math.min(0.98, decay * imp.intensity * (isFocused ? 1 : 0.25));
 
-            ctx.fillStyle = radial;
-            ctx.beginPath();
-            ctx.arc(anchor.x + 1, imp.y, bloomRadius, 0, Math.PI * 2);
-            ctx.fill();
+              // Vertical illumination along the 3px wall edge
+              const spreadH = imp.isWhale ? 34 : 22;
+              const barGrad = ctx.createLinearGradient(0, imp.y - spreadH, 0, imp.y + spreadH);
+              barGrad.addColorStop(0, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
+              barGrad.addColorStop(
+                0.5,
+                `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${alpha.toFixed(3)})`
+              );
+              barGrad.addColorStop(1, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
+              ctx.fillStyle = barGrad;
+              ctx.fillRect(anchor.x, anchor.barTop, 3, barH);
 
-            if (imp.isWhale) {
-              const progress = Math.min(1, Math.max(0, elapsed / duration));
-              const ringRadius = 6 + progress * 38;
+              // Localized absorption bloom + sharper expanding radial shockwave for whale impacts
+              ctx.save();
+              const clipW = imp.isWhale ? 56 : 29;
               ctx.beginPath();
-              ctx.arc(anchor.x + 1, imp.y, ringRadius, 0, Math.PI * 2);
-              ctx.strokeStyle = `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${(alpha * 0.85).toFixed(3)})`;
-              ctx.lineWidth = 1.5;
-              ctx.stroke();
-            }
+              ctx.rect(anchor.x - (clipW - 5), anchor.barTop - 16, clipW, barH + 32);
+              ctx.clip();
 
-            ctx.restore();
+              const bloomRadius = imp.isWhale ? 34 : 20;
+              const radial = ctx.createRadialGradient(
+                anchor.x + 1,
+                imp.y,
+                0.5,
+                anchor.x + 1,
+                imp.y,
+                bloomRadius
+              );
+              radial.addColorStop(
+                0,
+                `rgba(${highlightRgb[0]}, ${highlightRgb[1]}, ${highlightRgb[2]}, ${(alpha * (imp.isWhale ? 0.78 : 0.55)).toFixed(3)})`
+              );
+              radial.addColorStop(
+                0.35,
+                `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${(alpha * (imp.isWhale ? 0.56 : 0.4)).toFixed(3)})`
+              );
+              radial.addColorStop(1, `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, 0)`);
+
+              ctx.fillStyle = radial;
+              ctx.beginPath();
+              ctx.arc(anchor.x + 1, imp.y, bloomRadius, 0, Math.PI * 2);
+              ctx.fill();
+
+              if (imp.isWhale) {
+                const progress = Math.min(1, Math.max(0, elapsed / duration));
+                const ringRadius = 6 + progress * 38;
+                ctx.beginPath();
+                ctx.arc(anchor.x + 1, imp.y, ringRadius, 0, Math.PI * 2);
+                ctx.strokeStyle = `rgba(${impRgb[0]}, ${impRgb[1]}, ${impRgb[2]}, ${(alpha * 0.85).toFixed(3)})`;
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+              }
+
+              ctx.restore();
+            }
           }
         }
 
@@ -834,9 +1048,10 @@ export const LiquidityFlowCanvas = forwardRef<
         ref={containerRef}
         aria-label="Global liquidity flow stage"
         data-testid="liquidity-flow-stage"
+        data-layout={isVertical ? 'vertical' : 'horizontal'}
         data-surge={surgeEnabled ? 'active' : 'baseline'}
         data-selected-anchor={selectedAnchor ?? 'none'}
-        className="relative h-[340px] w-full overflow-hidden bg-[var(--bg-app)] sm:h-[420px] lg:h-[510px]"
+        className="relative h-[470px] w-full overflow-hidden bg-[var(--bg-app)] sm:h-[420px] lg:h-[510px]"
       >
         {/* Full-width HiDPI 60fps Canvas */}
         <canvas
@@ -850,20 +1065,41 @@ export const LiquidityFlowCanvas = forwardRef<
         />
 
         {/* Quiet Pole Editorial Column Labels */}
-        <div
-          className="pointer-events-none absolute top-2.5 flex items-center gap-2 text-[9px] font-medium tracking-[0.12em] text-[var(--text-muted)] uppercase sm:top-3.5 sm:text-[10px] sm:tracking-[0.14em]"
-          style={{ left: `${layout.leftAnchorX}px` }}
-        >
-          <span>{isCompactMobile ? 'Funding' : 'Funding & Collateral Sources'}</span>
-        </div>
-        <div
-          className="pointer-events-none absolute top-2.5 flex items-center gap-2 text-[9px] font-medium tracking-[0.12em] text-[var(--text-muted)] uppercase sm:top-3.5 sm:text-[10px] sm:tracking-[0.14em]"
-          style={{ left: `${layout.rightBarX + (isCompactMobile ? 8 : 16)}px` }}
-        >
-          <span>{isCompactMobile ? 'Destinations' : 'Risk Absorption Destinations'}</span>
-        </div>
+        {isVertical ? (
+          <>
+            <div
+              data-testid="mobile-header-funding"
+              className="pointer-events-none absolute left-1/2 -translate-x-1/2 -translate-y-1/2 text-[9px] font-medium tracking-[0.14em] text-[var(--text-muted)] uppercase"
+              style={{ top: `${layout.fundingHeaderY ?? 16}px` }}
+            >
+              FUNDING
+            </div>
+            <div
+              data-testid="mobile-header-destinations"
+              className="pointer-events-none absolute left-1/2 -translate-x-1/2 -translate-y-1/2 text-[8.5px] font-medium tracking-[0.08em] text-[var(--text-muted)] uppercase"
+              style={{ top: `${layout.destinationsHeaderY ?? layout.height - 94}px` }}
+            >
+              DESTINATIONS
+            </div>
+          </>
+        ) : (
+          <>
+            <div
+              className="pointer-events-none absolute top-3.5 flex items-center gap-2 text-[10px] font-medium tracking-[0.14em] text-[var(--text-muted)] uppercase"
+              style={{ left: `${layout.leftAnchorX}px` }}
+            >
+              <span>Funding &amp; Collateral Sources</span>
+            </div>
+            <div
+              className="pointer-events-none absolute top-3.5 flex items-center gap-2 text-[10px] font-medium tracking-[0.14em] text-[var(--text-muted)] uppercase"
+              style={{ left: `${layout.rightBarX + 16}px` }}
+            >
+              <span>Risk Absorption Destinations</span>
+            </div>
+          </>
+        )}
 
-        {/* LEFT POLE: 2 Borderless Editorial Anchors */}
+        {/* FUNDING ANCHORS: Top Row (Vertical Mobile) or Left Pole (Desktop >= 640px) */}
         {leftPillars.map((pillar) => {
           const pos = layout.anchors[pillar.id];
           const tone = getToneFromZScore(pillar.zScore);
@@ -879,6 +1115,7 @@ export const LiquidityFlowCanvas = forwardRef<
             selectedAnchor !== pillar.id &&
             selectedAnchor !== 'net-liquidity-core';
           const compactTitle = COMPACT_MOBILE_NAMES[pillar.id] ?? pillar.name;
+          const shortTicker = pillar.instrumentLabel.split(' ')[0];
 
           return (
             <button
@@ -890,39 +1127,55 @@ export const LiquidityFlowCanvas = forwardRef<
               aria-pressed={isSelected}
               data-testid={`pillar-anchor-${pillar.id}`}
               aria-label={`${pillar.name}, ${pillar.instrumentLabel} ${pillar.priceDisplay}, Z-score ${formatZScore(pillar.zScore)}`}
-              style={{
-                left: `${layout.leftAnchorX}px`,
-                top: `${pos.y}px`,
-                width: `${layout.leftAnchorWidth}px`,
-                transform: 'translateY(-50%)',
-              }}
-              className={`group absolute cursor-pointer py-1.5 text-left transition-opacity duration-200 sm:py-2 sm:pr-3 ${
-                isDimmed ? 'opacity-40 hover:opacity-85' : 'opacity-100'
-              }`}
+              style={
+                isVertical
+                  ? {
+                      left: `${pos.hitbox.left}px`,
+                      top: `${pos.hitbox.top}px`,
+                      width: `${pos.hitbox.width}px`,
+                      height: `${pos.hitbox.height}px`,
+                    }
+                  : {
+                      left: `${layout.leftAnchorX}px`,
+                      top: `${pos.y}px`,
+                      width: `${layout.leftAnchorWidth}px`,
+                      transform: 'translateY(-50%)',
+                    }
+              }
+              className={
+                isVertical
+                  ? `group absolute flex cursor-pointer flex-col items-center justify-center pb-1.5 text-center transition-opacity duration-200 ${
+                      isDimmed ? 'opacity-40 hover:opacity-85' : 'opacity-100'
+                    }`
+                  : `group absolute cursor-pointer py-2 pr-3 text-left transition-opacity duration-200 ${
+                      isDimmed ? 'opacity-40 hover:opacity-85' : 'opacity-100'
+                    }`
+              }
             >
-              {isCompactMobile ? (
+              {isVertical ? (
                 <>
-                  <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center justify-center gap-1 whitespace-nowrap">
                     <span
-                      className={`truncate text-[10px] font-semibold tracking-[0.06em] ${
+                      className={`text-[9.5px] font-semibold tracking-[0.08em] uppercase ${
                         isSelected ? 'text-[var(--accent-macro)]' : 'text-[var(--text-primary)]'
                       }`}
                     >
                       {compactTitle}
                     </span>
-                    <span className={`shrink-0 font-mono text-[10px] font-medium tabular-nums ${zColor}`}>
-                      {formatZScore(pillar.zScore)}
+                    <span className="text-[9px] text-[var(--border-strong)]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="font-mono text-[9.5px] font-medium tracking-[0.04em] text-[var(--text-muted)]">
+                      {shortTicker}
                     </span>
                   </div>
-                  <div className="mt-0.5 flex items-baseline justify-between gap-1">
-                    <OdometerNumber
-                      value={pillar.priceDisplay}
-                      className="truncate text-[12px] font-medium text-[var(--text-primary)]"
-                    />
-                    <span className="shrink-0 font-mono text-[9px] text-[var(--text-muted)]">
-                      {pillar.instrumentLabel.split(' ')[0]}
-                    </span>
-                  </div>
+                  <OdometerNumber
+                    value={formatCompactMobilePrice(pillar.rawPrice, pillar.priceDisplay)}
+                    className="mt-0.5 text-[14px] leading-tight font-semibold tracking-tight text-[var(--text-primary)]"
+                  />
+                  <span className={`mt-0.5 font-mono text-[10.5px] leading-tight font-medium tabular-nums ${zColor}`}>
+                    {formatZScore(pillar.zScore)}
+                  </span>
                 </>
               ) : (
                 <>
@@ -985,11 +1238,11 @@ export const LiquidityFlowCanvas = forwardRef<
             className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)] transition-colors group-hover:text-[var(--accent-macro)] sm:text-[26px]"
           />
           <span className="mt-0.5 max-w-[74px] text-[8px] leading-tight font-medium tracking-[0.08em] text-[var(--text-muted)] uppercase sm:mt-1.5 sm:max-w-[122px] sm:text-[10px] sm:tracking-[0.12em]">
-            {isCompactMobile ? 'NET LIQ' : 'NET LIQUIDITY CORE'}
+            {isVertical ? 'NET LIQ' : 'NET LIQUIDITY CORE'}
           </span>
         </button>
 
-        {/* RIGHT POLE: 4 Distinct Editorial Anchors (EQUITIES, GOLD 24/7, IND. METALS, CRYPTO 24/7) */}
+        {/* DESTINATION PILLARS: Bottom 4 Columns (Vertical Mobile) or Right Pole (Desktop >= 640px) */}
         {rightPillars.map((pillar) => {
           const pos = layout.anchors[pillar.id];
           const tone = getToneFromZScore(pillar.zScore);
@@ -1005,7 +1258,6 @@ export const LiquidityFlowCanvas = forwardRef<
             selectedAnchor !== pillar.id &&
             selectedAnchor !== 'net-liquidity-core';
           const compactTitle = COMPACT_MOBILE_NAMES[pillar.id] ?? pillar.name;
-          const rightPad = isCompactMobile ? 8 : 16;
 
           return (
             <button
@@ -1017,38 +1269,46 @@ export const LiquidityFlowCanvas = forwardRef<
               aria-pressed={isSelected}
               data-testid={`pillar-anchor-${pillar.id}`}
               aria-label={`${pillar.name}, ${pillar.instrumentLabel} ${pillar.priceDisplay}, Z-score ${formatZScore(pillar.zScore)}`}
-              style={{
-                left: `${layout.rightBarX + rightPad}px`,
-                top: `${pos.y}px`,
-                width: `${layout.rightAnchorWidth - rightPad}px`,
-                transform: 'translateY(-50%)',
-              }}
-              className={`group absolute cursor-pointer py-1 text-left transition-opacity duration-200 sm:py-1.5 ${
-                isDimmed ? 'opacity-40 hover:opacity-85' : 'opacity-100'
-              }`}
+              style={
+                isVertical
+                  ? {
+                      left: `${pos.hitbox.left}px`,
+                      top: `${pos.hitbox.top}px`,
+                      width: `${pos.hitbox.width}px`,
+                      height: `${pos.hitbox.height}px`,
+                    }
+                  : {
+                      left: `${layout.rightBarX + 16}px`,
+                      top: `${pos.y}px`,
+                      width: `${layout.rightAnchorWidth - 16}px`,
+                      transform: 'translateY(-50%)',
+                    }
+              }
+              className={
+                isVertical
+                  ? `group absolute flex cursor-pointer flex-col items-center justify-start pt-2.5 text-center transition-opacity duration-200 ${
+                      isDimmed ? 'opacity-40 hover:opacity-85' : 'opacity-100'
+                    }`
+                  : `group absolute cursor-pointer py-1.5 text-left transition-opacity duration-200 ${
+                      isDimmed ? 'opacity-40 hover:opacity-85' : 'opacity-100'
+                    }`
+              }
             >
-              {isCompactMobile ? (
+              {isVertical ? (
                 <>
-                  <div className="flex items-center justify-between gap-1">
-                    <span
-                      className={`truncate text-[9.5px] font-semibold tracking-[0.05em] ${
-                        isSelected ? 'text-[var(--accent-macro)]' : 'text-[var(--text-primary)]'
-                      }`}
-                    >
-                      {compactTitle}
-                    </span>
-                    <span className="shrink-0 font-mono text-[9px] text-[var(--text-muted)]">
-                      {pillar.instrumentLabel.split(' ')[0]}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 flex items-baseline justify-between gap-1">
-                    <span className="truncate font-mono text-[11px] font-medium tabular-nums text-[var(--text-primary)]">
-                      {pillar.priceDisplay}
-                    </span>
-                    <span className={`shrink-0 font-mono text-[9.5px] font-medium tabular-nums ${zColor}`}>
-                      {formatZScore(pillar.zScore)}
-                    </span>
-                  </div>
+                  <span
+                    className={`whitespace-nowrap text-[10px] leading-tight font-bold tracking-[0.04em] uppercase ${
+                      isSelected ? 'text-[var(--accent-macro)]' : 'text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {compactTitle}
+                  </span>
+                  <span className="mt-1 whitespace-nowrap font-mono text-[11.5px] leading-tight font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatCompactMobilePrice(pillar.rawPrice, pillar.priceDisplay)}
+                  </span>
+                  <span className={`mt-0.5 whitespace-nowrap font-mono text-[10.5px] leading-tight font-medium tabular-nums ${zColor}`}>
+                    {formatZScore(pillar.zScore)}
+                  </span>
                 </>
               ) : (
                 <>
@@ -1113,42 +1373,57 @@ export const LiquidityFlowCanvas = forwardRef<
             const isLeftPole = pillarId === 'usd-cash' || pillarId === 'sovereign-bonds';
             const isBuy = flash.event.side === 'BUY';
 
+            const flashStyle: React.CSSProperties = isVertical
+              ? isLeftPole
+                ? {
+                    left: `${Math.max(76, Math.min(layout.width - 76, pos.x))}px`,
+                    top: `${(pos.bottomAnchorY ?? pos.y) + 8}px`,
+                    transform: 'translate(-50%, 0)',
+                  }
+                : {
+                    left: `${Math.max(76, Math.min(layout.width - 76, pos.x))}px`,
+                    top: `${(pos.topAnchorY ?? pos.y) - 10}px`,
+                    transform: 'translate(-50%, -100%)',
+                  }
+              : isLeftPole
+                ? {
+                    left: `${pos.x + 14}px`,
+                    top: `${pos.y - 22}px`,
+                    transform: 'translateY(-50%)',
+                  }
+                : {
+                    left: `${layout.rightBarX - 14}px`,
+                    top: `${pos.y - 22}px`,
+                    transform: 'translate(-100%, -50%)',
+                  };
+
             return (
               <div
                 key={`whale-flash-${pillarId}`}
                 data-testid={`anchor-whale-flash-${pillarId}`}
                 data-visible={flash.visible ? 'true' : 'false'}
-                style={
-                  isLeftPole
-                    ? {
-                        left: `${pos.x + 14}px`,
-                        top: `${pos.y - 22}px`,
-                        transform: 'translateY(-50%)',
-                      }
-                    : {
-                        left: `${layout.rightBarX - 14}px`,
-                        top: `${pos.y - 22}px`,
-                        transform: 'translate(-100%, -50%)',
-                      }
-                }
-                className={`pointer-events-none absolute z-20 whitespace-nowrap bg-[var(--bg-surface)]/95 px-2 py-0.5 font-mono text-[10.5px] font-medium tracking-[0.04em] tabular-nums transition-opacity duration-300 ease-out ${
+                style={flashStyle}
+                className={`surface-floating num-tabular pointer-events-none absolute z-20 inline-flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-control)] bg-[var(--bg-surface)]/95 px-2 py-0.5 font-mono text-[10.5px] font-medium tracking-[0.04em] transition-opacity duration-300 ease-out ${
                   flash.visible ? 'opacity-100' : 'opacity-0'
                 } ${
                   isBuy
-                    ? 'border border-[var(--accent-inflow)]/60 text-[var(--accent-inflow)] shadow-[0_0_12px_rgba(16,185,129,0.22)]'
-                    : 'border border-[var(--accent-outflow)]/60 text-[var(--accent-outflow)] shadow-[0_0_12px_rgba(244,63,94,0.22)]'
+                    ? 'border border-[var(--accent-inflow)]/60 text-[var(--accent-inflow)]'
+                    : 'border border-[var(--accent-outflow)]/60 text-[var(--accent-outflow)]'
                 }`}
               >
-                ⚡ {formatWhaleNotional(flash.event.notionalUsd)} {flash.event.side} ·{' '}
-                {flash.event.displayTicker}
+                <Zap className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {formatWhaleNotional(flash.event.notionalUsd)} {flash.event.side} ·{' '}
+                  {flash.event.displayTicker}
+                </span>
               </div>
             );
           })}
 
         {/* Subtle Interaction Hint at Bottom Center when no anchor is selected */}
         {!selectedPillarData && (
-          <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap text-[10px] text-[var(--text-muted)] sm:bottom-3 sm:text-[11px]">
-            {isCompactMobile
+          <div className="pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 whitespace-nowrap text-[9.5px] text-[var(--text-muted)] sm:bottom-3 sm:text-[11px]">
+            {isVertical
               ? 'Tap any anchor to inspect flow drivers'
               : 'Click any liquidity anchor to isolate flow paths & inspect drivers'}
             {surgeEnabled && (
@@ -1162,7 +1437,7 @@ export const LiquidityFlowCanvas = forwardRef<
           <aside
             aria-label={`${selectedPillarData.name} flow breakdown`}
             data-testid="anchor-breakdown-card"
-            className="absolute inset-x-3 bottom-3 z-20 border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-lg sm:inset-x-auto sm:bottom-4 sm:left-6 sm:w-[332px] sm:p-4"
+            className="surface-floating absolute inset-x-3 bottom-3 z-20 rounded-[var(--radius-panel)] bg-[var(--bg-surface)] p-3.5 sm:inset-x-auto sm:bottom-4 sm:left-4 sm:w-[332px] sm:p-4"
           >
             <div className="flex items-start justify-between gap-3">
               <div>

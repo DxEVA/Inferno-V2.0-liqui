@@ -3,6 +3,7 @@ import { Moon, Settings, Sun } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import type { MacroMetric, Timeframe } from '../types/liquidity';
 import type { FreshnessTier } from '../types/market';
+import { MorphIconToggle } from './MorphIconToggle';
 import { OdometerNumber } from './OdometerNumber';
 
 export type TerminalLens = 'global-flow' | 'crypto-flow' | 'inferno-desk';
@@ -66,7 +67,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
   return (
     <header className="w-full border-b border-[var(--border-hairline)] bg-[var(--bg-app)]">
-      <div className="flex h-12 w-full items-center justify-between gap-1 px-3 md:h-14 md:px-2 2xl:gap-3 2xl:px-6">
+      <div className="flex h-12 w-full items-center justify-between gap-1 px-3 md:h-14 md:px-4 2xl:gap-3">
         {/* Left: Wordmark + Lens Segmented Switch (md+) + Muted Gold Regime Text (md+) */}
         <div className="flex min-w-0 shrink-0 items-center gap-1.5 2xl:gap-2.5">
           <h1 className="whitespace-nowrap text-[11px] font-semibold tracking-[0.12em] text-[var(--text-primary)] md:text-[10.5px] md:tracking-[0.10em] 2xl:text-[12px] 2xl:tracking-[0.14em]">
@@ -87,7 +88,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
           {/* Surgical Lens Switch: [ GLOBAL FLOW ] | [ CRYPTO FLOW ] | [ INFERNO DESK ] (md+) */}
           <div
-            className="hidden shrink-0 items-center border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 md:inline-flex"
+            className="hidden shrink-0 items-center gap-0.5 rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 md:inline-flex"
             role="group"
             aria-label="Terminal lens selector"
             data-testid="lens-switcher"
@@ -97,37 +98,35 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
               onClick={() => onLensChange('global-flow')}
               aria-pressed={activeLens === 'global-flow'}
               data-testid="lens-global-flow"
-              className={`cursor-pointer whitespace-nowrap px-1.5 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors duration-150 2xl:text-[10px] 2xl:tracking-[0.06em] ${
+              className={`cursor-pointer whitespace-nowrap rounded-[var(--radius-control)] px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors duration-[160ms] ease-[cubic-bezier(0.2,0,0,1)] 2xl:text-[10px] 2xl:tracking-[0.06em] ${
                 activeLens === 'global-flow'
-                  ? 'bg-[var(--border-hairline)] font-medium text-[var(--text-primary)]'
+                  ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
               GLOBAL FLOW
             </button>
-            <span className="mx-0.5 h-3 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
             <button
               type="button"
               onClick={() => onLensChange('crypto-flow')}
               aria-pressed={activeLens === 'crypto-flow'}
               data-testid="lens-crypto-flow"
-              className={`cursor-pointer whitespace-nowrap px-1.5 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors duration-150 2xl:text-[10px] 2xl:tracking-[0.06em] ${
+              className={`cursor-pointer whitespace-nowrap rounded-[var(--radius-control)] px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors duration-[160ms] ease-[cubic-bezier(0.2,0,0,1)] 2xl:text-[10px] 2xl:tracking-[0.06em] ${
                 activeLens === 'crypto-flow'
-                  ? 'bg-[var(--border-hairline)] font-medium text-[var(--accent-inflow)]'
+                  ? 'bg-[var(--bg-surface)] font-medium text-[var(--accent-inflow)] shadow-xs'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
               CRYPTO FLOW
             </button>
-            <span className="mx-0.5 h-3 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
             <button
               type="button"
               onClick={() => onLensChange('inferno-desk')}
               aria-pressed={activeLens === 'inferno-desk'}
               data-testid="lens-inferno-desk"
-              className={`cursor-pointer whitespace-nowrap px-1.5 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors duration-150 2xl:text-[10px] 2xl:tracking-[0.06em] ${
+              className={`cursor-pointer whitespace-nowrap rounded-[var(--radius-control)] px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors duration-[160ms] ease-[cubic-bezier(0.2,0,0,1)] 2xl:text-[10px] 2xl:tracking-[0.06em] ${
                 activeLens === 'inferno-desk'
-                  ? 'bg-[var(--border-hairline)] font-medium text-[var(--accent-macro)]'
+                  ? 'bg-[var(--bg-surface)] font-medium text-[var(--accent-macro)] shadow-xs'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
@@ -218,7 +217,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <span className="hidden h-3.5 w-px bg-[var(--border-hairline)] lg:inline-block" aria-hidden="true" />
 
           <div
-            className="hidden items-center border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 md:inline-flex"
+            className="hidden items-center gap-0.5 rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 md:inline-flex"
             role="group"
             aria-label="Timeframe selector"
           >
@@ -230,9 +229,9 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                   type="button"
                   onClick={() => onTimeframeChange(tf)}
                   aria-pressed={active}
-                  className={`cursor-pointer whitespace-nowrap px-1 py-0.5 font-mono text-[9.5px] tabular-nums transition-colors duration-150 2xl:px-1.5 2xl:text-[11px] ${
+                  className={`num-tabular cursor-pointer whitespace-nowrap rounded-[var(--radius-control)] px-1.5 py-0.5 font-mono text-[9.5px] transition-colors duration-[160ms] ease-[cubic-bezier(0.2,0,0,1)] 2xl:text-[11px] ${
                     active
-                      ? 'bg-[var(--border-hairline)] font-medium text-[var(--text-primary)]'
+                      ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
@@ -242,20 +241,21 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
             })}
           </div>
 
-          {/* Minimalist Sun / Moon Theme Toggle right beside Settings gear */}
+          {/* Minimalist Sun / Moon Theme Toggle with 180ms Blur-Scale Morph */}
           <button
             type="button"
             onClick={toggleTheme}
             data-testid="theme-toggle-btn"
             aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
             title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-            className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] md:h-7 md:w-7"
+            className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] md:h-7 md:w-7"
           >
-            {theme === 'dark' ? (
-              <Sun className="h-3.5 w-3.5" strokeWidth={1.75} />
-            ) : (
-              <Moon className="h-3.5 w-3.5" strokeWidth={1.75} />
-            )}
+            <MorphIconToggle
+              active={theme === 'light'}
+              sizeClassName="h-3.5 w-3.5"
+              primary={<Sun className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              secondary={<Moon className="h-3.5 w-3.5" strokeWidth={1.75} />}
+            />
           </button>
 
           <button
@@ -263,7 +263,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
             onClick={onOpenSettings}
             aria-label="Open simulation and display settings"
             title={surgeEnabled ? 'Settings (Flow Surge Active)' : 'Settings'}
-            className={`relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center border transition-colors duration-150 md:h-7 md:w-7 ${
+            className={`relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control)] border transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] md:h-7 md:w-7 ${
               surgeEnabled
                 ? 'border-[var(--accent-macro)]/50 bg-[var(--bg-surface)] text-[var(--accent-macro)]'
                 : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
@@ -278,7 +278,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
             aria-pressed={tutorOpen}
             aria-label="Toggle quantitative tutor drawer"
             data-testid="tutor-drawer-trigger"
-            className={`hidden h-7 shrink-0 cursor-pointer items-center justify-center border px-1.5 font-mono text-[9.5px] tracking-[0.06em] transition-colors duration-150 md:inline-flex 2xl:px-2 2xl:text-[10px] 2xl:tracking-[0.08em] ${
+            className={`hidden h-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control)] border px-2 font-mono text-[9.5px] tracking-[0.06em] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] md:inline-flex 2xl:text-[10px] 2xl:tracking-[0.08em] ${
               tutorOpen
                 ? 'border-[var(--accent-macro)]/50 bg-[var(--bg-surface)] text-[var(--accent-macro)]'
                 : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
@@ -292,7 +292,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
       {/* Responsive secondary macro sub-strip (36px on mobile < 768px; hidden on xl+ so desktop stays strictly 56px single-row) */}
       <div
         data-testid="mobile-macro-substrip"
-        className="no-scrollbar flex h-9 items-center gap-3 overflow-x-auto whitespace-nowrap border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 md:h-auto md:gap-4 md:bg-[var(--bg-app)] md:px-5 md:py-2 xl:hidden"
+        className="no-scrollbar flex h-9 items-center gap-3 overflow-x-auto whitespace-nowrap border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 md:h-auto md:gap-4 md:bg-[var(--bg-app)] md:px-4 md:py-2 xl:hidden"
       >
         {macroStrip.map((item, idx) => {
           const deltaColor =

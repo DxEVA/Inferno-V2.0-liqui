@@ -20,7 +20,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     label: string;
     testId: string;
     activeClass: string;
-    Icon: React.FC<{ className?: string; strokeWidth?: number }>;
+    Icon: React.FC<{
+      className?: string;
+      strokeWidth?: number;
+      fill?: string;
+      fillOpacity?: number;
+    }>;
   }> = [
     {
       id: 'global-flow',
@@ -59,12 +64,13 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
               key={id}
               type="button"
               data-testid={testId}
+              data-active={active ? 'true' : 'false'}
               aria-current={active ? 'page' : undefined}
               onClick={() => {
                 if (tutorOpen) onToggleTutor();
                 onLensChange(id);
               }}
-              className={`relative flex min-h-[52px] cursor-pointer flex-col items-center justify-center gap-0.5 font-mono text-[10px] tracking-[0.04em] transition-colors ${
+              className={`relative flex min-h-[52px] cursor-pointer flex-col items-center justify-center gap-0.5 font-mono text-[10px] tracking-[0.04em] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] ${
                 active ? `${activeClass} font-semibold` : 'text-[var(--text-muted)]'
               }`}
             >
@@ -74,7 +80,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
                   aria-hidden="true"
                 />
               )}
-              <Icon className="h-4 w-4" strokeWidth={1.75} />
+              <Icon
+                className="h-4 w-4"
+                strokeWidth={active ? 1.85 : 1.5}
+                fill={active ? 'currentColor' : 'none'}
+                fillOpacity={active ? 0.2 : 0}
+              />
               <span>{label}</span>
             </button>
           );
@@ -83,9 +94,10 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         <button
           type="button"
           data-testid="mobile-nav-tutor"
+          data-active={tutorOpen ? 'true' : 'false'}
           aria-pressed={tutorOpen}
           onClick={onToggleTutor}
-          className={`relative flex min-h-[52px] cursor-pointer flex-col items-center justify-center gap-0.5 font-mono text-[10px] tracking-[0.04em] transition-colors ${
+          className={`relative flex min-h-[52px] cursor-pointer flex-col items-center justify-center gap-0.5 font-mono text-[10px] tracking-[0.04em] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] ${
             tutorOpen
               ? 'font-semibold text-[var(--accent-macro)]'
               : 'text-[var(--text-muted)]'
@@ -97,7 +109,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
               aria-hidden="true"
             />
           )}
-          <BookOpen className="h-4 w-4" strokeWidth={1.75} />
+          <BookOpen
+            className="h-4 w-4"
+            strokeWidth={tutorOpen ? 1.85 : 1.5}
+            fill={tutorOpen ? 'currentColor' : 'none'}
+            fillOpacity={tutorOpen ? 0.2 : 0}
+          />
           <span>Tutor</span>
         </button>
       </div>

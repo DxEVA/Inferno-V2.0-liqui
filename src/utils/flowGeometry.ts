@@ -23,9 +23,28 @@ export interface FlowPathSpec {
   tone: SemanticTone;
 }
 
+export interface AnchorHitbox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface StageAnchorMetrics {
+  x: number;
+  y: number;
+  barTop: number;
+  barBottom: number;
+  bottomAnchorY?: number;
+  topAnchorY?: number;
+  barWidth?: number;
+  hitbox: AnchorHitbox;
+}
+
 export interface StageLayoutMetrics {
   width: number;
   height: number;
+  isVertical: boolean;
   coreCenter: Point2D;
   coreRadius: number;
   outerCoreRadius: number;
@@ -33,15 +52,9 @@ export interface StageLayoutMetrics {
   rightAnchorWidth: number;
   leftAnchorX: number;
   rightBarX: number;
-  anchors: Record<
-    PillarId,
-    {
-      x: number;
-      y: number;
-      barTop: number;
-      barBottom: number;
-    }
-  >;
+  fundingHeaderY?: number;
+  destinationsHeaderY?: number;
+  anchors: Record<PillarId, StageAnchorMetrics>;
 }
 
 export interface TrailPoint {
@@ -62,6 +75,7 @@ export interface FlowParticle {
 
 export interface WallImpulse {
   pillarId: PillarId;
+  x?: number;
   y: number;
   createdAt: number;
   intensity: number;
@@ -80,6 +94,39 @@ export const RIGHT_POLE_PILLAR_IDS: ReadonlyArray<PillarId> = [
   'ind-metals',
   'crypto',
 ];
+export const FUNDING_POLE_PILLAR_IDS: ReadonlyArray<PillarId> = [
+  'usd-cash',
+  'sovereign-bonds',
+];
+
+/**
+ * Formats compact tabular prices for narrow mobile (< 640px) destination columns
+ * so large figures never collide horizontally:
+ * - >= 10,000 => $XX.XK (e.g. $59.1K)
+ * - >= 1,000  => $X,XXX (0 decimals, e.g. $3,654)
+ * - >= 100 with '$' prefix => $XXX.X (e.g. $598.4); index without '$' keeps 2 decimals (103.42)
+ * - < 100 => $XX.XX (e.g. $28.30)
+ */
+export function formatCompactMobilePrice(
+  rawPrice: number,
+  fallbackDisplay: string
+): string {
+  if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
+    return fallbackDisplay;
+  }
+  const hasDollar = fallbackDisplay.trim().startsWith('$');
+  const prefix = hasDollar ? '$' : '';
+  if (rawPrice >= 10_000) {
+    return `${prefix}${(rawPrice / 1000).toFixed(1)}K`;
+  }
+  if (rawPrice >= 1_000) {
+    return `${prefix}${Math.round(rawPrice).toLocaleString('en-US')}`;
+  }
+  if (rawPrice >= 100) {
+    return hasDollar ? `${prefix}${rawPrice.toFixed(1)}` : rawPrice.toFixed(2);
+  }
+  return `${prefix}${rawPrice.toFixed(2)}`;
+}
 
 /**
  * Exact logarithmic order-sized particle radius formula:
@@ -119,86 +166,110 @@ export function computeOrderParticleRadius(
  * Deterministic layout metrics shared identically between the HTML5 Canvas
  * renderer and the interactive editorial anchor overlays so all 6 conduits
  * terminate pixel-precisely at each anchor edge with zero crossings.
+ *
+ * - width < 640px: Top (2 Funding) -> Center Core -> Bottom (4 Destinations) vertical cascade
+ * - width >= 640px: Untouched Left -> Center -> Right horizontal topology
  */
 export function computeStageLayout(width: number, height: number): StageLayoutMetrics {
-  const isCompactMobile = width > 0 && width < 640;
+  const isVertical = width > 0 && width < 640;
 
-  if (isCompactMobile) {
+  if (isVertical) {
     const safeW = Math.max(320, width);
-    const safeH = Math.max(320, height);
-    const sideMargin = 10;
-    const leftAnchorWidth = Math.min(114, Math.max(92, Math.round(safeW * 0.275)));
-    const rightAnchorWidth = Math.min(122, Math.max(98, Math.round(safeW * 0.295)));
+    const safeH = Math.max(420, height);
+
+    const fundingHeaderY = 16;
+    const fundingBarY = 92;
+    const fundingBlockCenterY = 61; // spans ~36 to 86
+    const fundingBarWidth = 36;
+    const fundingHitboxW = Math.min(148, Math.round(safeW * 0.42));
+    const fundingHitboxTop = 30;
+    const fundingHitboxH = 66;
 
     const coreCenter: Point2D = {
       x: safeW * 0.5,
-      y: safeH * 0.51,
+      y: safeH * 0.44,
     };
-    const coreRadius = Math.min(44, Math.max(34, Math.round(safeH * 0.118)));
+    const coreRadius = Number(Math.min(44, safeW * 0.115).toFixed(2));
     const outerCoreRadius = coreRadius + 7;
 
-    const leftAnchorX = sideMargin;
-    const leftDepartureX = leftAnchorX + leftAnchorWidth + 4;
-    const rightBarX = safeW - sideMargin - rightAnchorWidth;
+    const destinationsHeaderY = safeH - 94;
+    const destBarY = safeH - 80;
+    const destBlockCenterY = safeH - 44; // spans ~height-74 to height-14
+    const destBarWidth = 32;
+    const destHitboxW = Math.floor(safeW * 0.24);
+    const destHitboxTop = destBarY - 4;
+    const destHitboxH = 68;
 
-    const leftYs = [safeH * 0.34, safeH * 0.68];
-    const rightYs = [safeH * 0.2, safeH * 0.41, safeH * 0.62, safeH * 0.83];
-    const leftBarHalfHeight = 24;
-    const rightBarHalfHeight = 20;
+    const usdX = safeW * 0.27;
+    const bondsX = safeW * 0.73;
+
+    const eqX = safeW * 0.13;
+    const goldX = safeW * 0.38;
+    const metalsX = safeW * 0.62;
+    const cryptoX = safeW * 0.87;
+
+    const makeTopAnchor = (cx: number): StageAnchorMetrics => ({
+      x: cx,
+      y: fundingBlockCenterY,
+      barTop: fundingBarY - 1.25,
+      barBottom: fundingBarY + 1.25,
+      bottomAnchorY: fundingBarY,
+      barWidth: fundingBarWidth,
+      hitbox: {
+        left: Math.round(cx - fundingHitboxW / 2),
+        top: fundingHitboxTop,
+        width: fundingHitboxW,
+        height: fundingHitboxH,
+      },
+    });
+
+    const makeBottomAnchor = (cx: number): StageAnchorMetrics => ({
+      x: cx,
+      y: destBlockCenterY,
+      barTop: destBarY - 1.25,
+      barBottom: destBarY + 1.25,
+      topAnchorY: destBarY,
+      barWidth: destBarWidth,
+      hitbox: {
+        left: Math.round(cx - destHitboxW / 2),
+        top: destHitboxTop,
+        width: destHitboxW,
+        height: destHitboxH,
+      },
+    });
 
     return {
       width: safeW,
       height: safeH,
+      isVertical: true,
       coreCenter,
       coreRadius,
       outerCoreRadius,
-      leftAnchorWidth,
-      rightAnchorWidth,
-      leftAnchorX,
-      rightBarX,
+      leftAnchorWidth: fundingHitboxW,
+      rightAnchorWidth: destHitboxW,
+      leftAnchorX: Math.round(usdX - fundingHitboxW / 2),
+      rightBarX: Math.round(eqX - destHitboxW / 2),
+      fundingHeaderY,
+      destinationsHeaderY,
       anchors: {
-        'usd-cash': {
-          x: leftDepartureX,
-          y: leftYs[0],
-          barTop: leftYs[0] - leftBarHalfHeight,
-          barBottom: leftYs[0] + leftBarHalfHeight,
-        },
-        'sovereign-bonds': {
-          x: leftDepartureX,
-          y: leftYs[1],
-          barTop: leftYs[1] - leftBarHalfHeight,
-          barBottom: leftYs[1] + leftBarHalfHeight,
-        },
+        'usd-cash': makeTopAnchor(usdX),
+        'sovereign-bonds': makeTopAnchor(bondsX),
         'net-liquidity-core': {
           x: coreCenter.x,
           y: coreCenter.y,
           barTop: coreCenter.y - coreRadius,
           barBottom: coreCenter.y + coreRadius,
+          hitbox: {
+            left: Math.round(coreCenter.x - coreRadius),
+            top: Math.round(coreCenter.y - coreRadius),
+            width: Math.round(coreRadius * 2),
+            height: Math.round(coreRadius * 2),
+          },
         },
-        equities: {
-          x: rightBarX,
-          y: rightYs[0],
-          barTop: rightYs[0] - rightBarHalfHeight,
-          barBottom: rightYs[0] + rightBarHalfHeight,
-        },
-        gold: {
-          x: rightBarX,
-          y: rightYs[1],
-          barTop: rightYs[1] - rightBarHalfHeight,
-          barBottom: rightYs[1] + rightBarHalfHeight,
-        },
-        'ind-metals': {
-          x: rightBarX,
-          y: rightYs[2],
-          barTop: rightYs[2] - rightBarHalfHeight,
-          barBottom: rightYs[2] + rightBarHalfHeight,
-        },
-        crypto: {
-          x: rightBarX,
-          y: rightYs[3],
-          barTop: rightYs[3] - rightBarHalfHeight,
-          barBottom: rightYs[3] + rightBarHalfHeight,
-        },
+        equities: makeBottomAnchor(eqX),
+        gold: makeBottomAnchor(goldX),
+        'ind-metals': makeBottomAnchor(metalsX),
+        crypto: makeBottomAnchor(cryptoX),
       },
     };
   }
@@ -230,6 +301,7 @@ export function computeStageLayout(width: number, height: number): StageLayoutMe
   return {
     width: safeW,
     height: safeH,
+    isVertical: false,
     coreCenter,
     coreRadius,
     outerCoreRadius,
@@ -243,57 +315,220 @@ export function computeStageLayout(width: number, height: number): StageLayoutMe
         y: leftYs[0],
         barTop: leftYs[0] - leftBarHalfHeight,
         barBottom: leftYs[0] + leftBarHalfHeight,
+        hitbox: {
+          left: leftAnchorX,
+          top: leftYs[0] - leftBarHalfHeight,
+          width: leftAnchorWidth,
+          height: leftBarHalfHeight * 2,
+        },
       },
       'sovereign-bonds': {
         x: leftDepartureX,
         y: leftYs[1],
         barTop: leftYs[1] - leftBarHalfHeight,
         barBottom: leftYs[1] + leftBarHalfHeight,
+        hitbox: {
+          left: leftAnchorX,
+          top: leftYs[1] - leftBarHalfHeight,
+          width: leftAnchorWidth,
+          height: leftBarHalfHeight * 2,
+        },
       },
       'net-liquidity-core': {
         x: coreCenter.x,
         y: coreCenter.y,
         barTop: coreCenter.y - coreRadius,
         barBottom: coreCenter.y + coreRadius,
+        hitbox: {
+          left: coreCenter.x - coreRadius,
+          top: coreCenter.y - coreRadius,
+          width: coreRadius * 2,
+          height: coreRadius * 2,
+        },
       },
       equities: {
         x: rightBarX,
         y: rightYs[0],
         barTop: rightYs[0] - rightBarHalfHeight,
         barBottom: rightYs[0] + rightBarHalfHeight,
+        hitbox: {
+          left: rightBarX + 16,
+          top: rightYs[0] - rightBarHalfHeight,
+          width: rightAnchorWidth - 16,
+          height: rightBarHalfHeight * 2,
+        },
       },
       gold: {
         x: rightBarX,
         y: rightYs[1],
         barTop: rightYs[1] - rightBarHalfHeight,
         barBottom: rightYs[1] + rightBarHalfHeight,
+        hitbox: {
+          left: rightBarX + 16,
+          top: rightYs[1] - rightBarHalfHeight,
+          width: rightAnchorWidth - 16,
+          height: rightBarHalfHeight * 2,
+        },
       },
       'ind-metals': {
         x: rightBarX,
         y: rightYs[2],
         barTop: rightYs[2] - rightBarHalfHeight,
         barBottom: rightYs[2] + rightBarHalfHeight,
+        hitbox: {
+          left: rightBarX + 16,
+          top: rightYs[2] - rightBarHalfHeight,
+          width: rightAnchorWidth - 16,
+          height: rightBarHalfHeight * 2,
+        },
       },
       crypto: {
         x: rightBarX,
         y: rightYs[3],
         barTop: rightYs[3] - rightBarHalfHeight,
         barBottom: rightYs[3] + rightBarHalfHeight,
+        hitbox: {
+          left: rightBarX + 16,
+          top: rightYs[3] - rightBarHalfHeight,
+          width: rightAnchorWidth - 16,
+          height: rightBarHalfHeight * 2,
+        },
       },
     },
   };
 }
 
 /**
- * Builds 6 non-crossing horizontal-tangent cubic Bezier curves:
- * 2 Left Pole -> Center Core, 4 Center Core -> Right Pole
- * (Equities, Gold 24/7, Ind. Metals, Crypto 24/7).
+ * Builds 6 non-crossing cubic Bezier curves:
+ * - Desktop (>= 640px): horizontal-tangent Left -> Core -> Right curves
+ * - Mobile (< 640px): vertical-tangent Top (Funding) -> Core -> Bottom (Destinations) S-ribbons
  */
 export function buildFlowPaths(
   layout: StageLayoutMetrics,
   pillarZScores: Record<PillarId, number>
 ): FlowPathSpec[] {
-  const { coreCenter, coreRadius, anchors } = layout;
+  const { coreCenter, coreRadius, anchors, isVertical } = layout;
+
+  const toneFor = (z: number): SemanticTone => (z >= 0 ? 'inflow' : 'outflow');
+
+  const usdZ = pillarZScores['usd-cash'] ?? -0.84;
+  const bondsZ = pillarZScores['sovereign-bonds'] ?? 0.62;
+  const eqZ = pillarZScores.equities ?? 1.35;
+  const goldZ = pillarZScores.gold ?? 0.88;
+  const indMetalsZ = pillarZScores['ind-metals'] ?? 0.94;
+  const cryptoZ = pillarZScores.crypto ?? 2.14;
+
+  if (isVertical) {
+    const makeVerticalCurve = (p0: Point2D, p3: Point2D): CubicBezierCurve => {
+      const dy = p3.y - p0.y;
+      return {
+        p0,
+        cp1: { x: p0.x, y: p0.y + dy * 0.55 },
+        cp2: { x: p3.x, y: p3.y - dy * 0.55 },
+        p3,
+      };
+    };
+
+    const coreTopPoint = (fanOffset: number): Point2D => {
+      const clampedDx = Math.max(-coreRadius + 6, Math.min(coreRadius - 6, fanOffset));
+      return {
+        x: coreCenter.x + clampedDx,
+        y: coreCenter.y - Math.sqrt(Math.max(1, coreRadius * coreRadius - clampedDx * clampedDx)),
+      };
+    };
+
+    const coreBottomPoint = (fanOffset: number): Point2D => {
+      const clampedDx = Math.max(-coreRadius + 6, Math.min(coreRadius - 6, fanOffset));
+      return {
+        x: coreCenter.x + clampedDx,
+        y: coreCenter.y + Math.sqrt(Math.max(1, coreRadius * coreRadius - clampedDx * clampedDx)),
+      };
+    };
+
+    return [
+      {
+        id: 'usd-to-core',
+        sourceId: 'usd-cash',
+        targetId: 'net-liquidity-core',
+        side: 'left-to-core',
+        pillarId: 'usd-cash',
+        curve: makeVerticalCurve(
+          { x: anchors['usd-cash'].x, y: anchors['usd-cash'].bottomAnchorY ?? anchors['usd-cash'].barBottom },
+          coreTopPoint(-16)
+        ),
+        zScore: usdZ,
+        tone: toneFor(usdZ),
+      },
+      {
+        id: 'bonds-to-core',
+        sourceId: 'sovereign-bonds',
+        targetId: 'net-liquidity-core',
+        side: 'left-to-core',
+        pillarId: 'sovereign-bonds',
+        curve: makeVerticalCurve(
+          {
+            x: anchors['sovereign-bonds'].x,
+            y: anchors['sovereign-bonds'].bottomAnchorY ?? anchors['sovereign-bonds'].barBottom,
+          },
+          coreTopPoint(16)
+        ),
+        zScore: bondsZ,
+        tone: toneFor(bondsZ),
+      },
+      {
+        id: 'core-to-equities',
+        sourceId: 'net-liquidity-core',
+        targetId: 'equities',
+        side: 'core-to-right',
+        pillarId: 'equities',
+        curve: makeVerticalCurve(
+          coreBottomPoint(-24),
+          { x: anchors.equities.x, y: anchors.equities.topAnchorY ?? anchors.equities.barTop }
+        ),
+        zScore: eqZ,
+        tone: toneFor(eqZ),
+      },
+      {
+        id: 'core-to-gold',
+        sourceId: 'net-liquidity-core',
+        targetId: 'gold',
+        side: 'core-to-right',
+        pillarId: 'gold',
+        curve: makeVerticalCurve(
+          coreBottomPoint(-8),
+          { x: anchors.gold.x, y: anchors.gold.topAnchorY ?? anchors.gold.barTop }
+        ),
+        zScore: goldZ,
+        tone: toneFor(goldZ),
+      },
+      {
+        id: 'core-to-ind-metals',
+        sourceId: 'net-liquidity-core',
+        targetId: 'ind-metals',
+        side: 'core-to-right',
+        pillarId: 'ind-metals',
+        curve: makeVerticalCurve(
+          coreBottomPoint(8),
+          { x: anchors['ind-metals'].x, y: anchors['ind-metals'].topAnchorY ?? anchors['ind-metals'].barTop }
+        ),
+        zScore: indMetalsZ,
+        tone: toneFor(indMetalsZ),
+      },
+      {
+        id: 'core-to-crypto',
+        sourceId: 'net-liquidity-core',
+        targetId: 'crypto',
+        side: 'core-to-right',
+        pillarId: 'crypto',
+        curve: makeVerticalCurve(
+          coreBottomPoint(24),
+          { x: anchors.crypto.x, y: anchors.crypto.topAnchorY ?? anchors.crypto.barTop }
+        ),
+        zScore: cryptoZ,
+        tone: toneFor(cryptoZ),
+      },
+    ];
+  }
 
   const makeCurve = (p0: Point2D, p3: Point2D): CubicBezierCurve => {
     const dx = p3.x - p0.x;
@@ -304,15 +539,6 @@ export function buildFlowPaths(
       p3,
     };
   };
-
-  const toneFor = (z: number): SemanticTone => (z >= 0 ? 'inflow' : 'outflow');
-
-  const usdZ = pillarZScores['usd-cash'] ?? -0.84;
-  const bondsZ = pillarZScores['sovereign-bonds'] ?? 0.62;
-  const eqZ = pillarZScores.equities ?? 1.35;
-  const goldZ = pillarZScores.gold ?? 0.88;
-  const indMetalsZ = pillarZScores['ind-metals'] ?? 0.94;
-  const cryptoZ = pillarZScores.crypto ?? 2.14;
 
   const coreLeftPoint = (dy: number): Point2D => {
     const safeDy = Math.max(-coreRadius + 6, Math.min(coreRadius - 6, dy));
@@ -436,15 +662,24 @@ export function evalCubicBezier(curve: CubicBezierCurve, t: number): Point2D {
 
 /**
  * Evaluates a particle's screen coordinate along the cubic Bezier path
- * with organic lane spread `sin(t * Math.PI) * laneOffset`.
+ * with organic perpendicular lane spread `sin(t * Math.PI) * laneOffset`.
+ * - Horizontal curves spread along Y.
+ * - Vertical mobile curves spread along X (scaled to 0.45x so columns stay crisp).
  */
 export function evalParticlePosition(
   curve: CubicBezierCurve,
   t: number,
-  laneOffset: number
+  laneOffset: number,
+  isVertical: boolean = false
 ): Point2D {
   const base = evalCubicBezier(curve, t);
   const spread = Math.sin(Math.max(0, Math.min(1, t)) * Math.PI) * laneOffset;
+  if (isVertical) {
+    return {
+      x: base.x + spread * 0.45,
+      y: base.y,
+    };
+  }
   return {
     x: base.x,
     y: base.y + spread,
@@ -520,7 +755,8 @@ export function createSeededRandom(seed: number): () => number {
 export function createParticlePool(
   paths: FlowPathSpec[],
   surgeEnabled: boolean,
-  seed: number = 42071
+  seed: number = 42071,
+  isVertical: boolean = false
 ): FlowParticle[] {
   const rand = createSeededRandom(seed);
   const counts = allocateParticleCounts(
@@ -547,7 +783,7 @@ export function createParticlePool(
       const trail: TrailPoint[] = [];
       for (let k = 0; k < TRAIL_POINT_COUNT; k++) {
         const sampleT = Math.max(0, t - k * 0.012);
-        trail.push(evalParticlePosition(path.curve, sampleT, laneOffset));
+        trail.push(evalParticlePosition(path.curve, sampleT, laneOffset, isVertical));
       }
 
       pool.push({

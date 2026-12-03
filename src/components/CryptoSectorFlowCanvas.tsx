@@ -235,11 +235,13 @@ export const CryptoSectorFlowCanvas = forwardRef<
     });
     ro.observe(container);
 
+    const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     let rafId = 0;
     let lastTs = performance.now();
 
     const draw = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      const motionScale = reducedMotionQuery.matches ? 0.15 : 1.0;
       lastTs = now;
 
       const ctx = canvas.getContext('2d');
@@ -578,10 +580,10 @@ export const CryptoSectorFlowCanvas = forwardRef<
         if (p.stage === 'left') {
           const ribbon = leftMap.get(`${p.sectorId}:${p.polarity}`);
           if (!ribbon) {
-            p.t = (p.t + dt * 0.2) % 1;
+            p.t = (p.t + dt * 0.2 * motionScale) % 1;
             continue;
           }
-          p.t += dt * p.speed * ribbon.intensity;
+          p.t += dt * p.speed * ribbon.intensity * motionScale;
           if (p.t >= 1) {
             if (p.goldSpark) {
               particles.splice(i, 1);
@@ -618,7 +620,7 @@ export const CryptoSectorFlowCanvas = forwardRef<
           const pool = rightRibbons.filter((r) => r.polarity === p.polarity);
           if (pool.length === 0) continue;
           const ribbon = pool[i % pool.length];
-          p.t += dt * p.speed;
+          p.t += dt * p.speed * motionScale;
           if (p.t >= 1) p.t -= 1;
           const highlighted = isRightRibbonHighlighted(ribbon);
           const pos = cubicBezierPoint(
@@ -968,7 +970,7 @@ export const CryptoSectorFlowCanvas = forwardRef<
       className="flex h-[500px] flex-col bg-[var(--bg-app)]"
     >
       {/* Top Micro-Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 md:px-4">
         <div className="flex flex-wrap items-baseline gap-2.5">
           <h2 className="text-[13px] font-medium tracking-[-0.01em] text-[var(--text-primary)]">
             Crypto money flow
@@ -987,7 +989,7 @@ export const CryptoSectorFlowCanvas = forwardRef<
 
         <div className="flex items-center gap-2.5">
           <div
-            className="inline-flex items-center border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5"
+            className="inline-flex items-center gap-0.5 rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
             role="group"
             aria-label="Crypto money flow window"
             data-testid="crypto-flow-window-selector"
@@ -1001,9 +1003,9 @@ export const CryptoSectorFlowCanvas = forwardRef<
                   onClick={() => onWindowChange(opt.id)}
                   aria-pressed={active}
                   data-testid={`crypto-window-${opt.id.toLowerCase()}`}
-                  className={`cursor-pointer whitespace-nowrap px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors ${
+                  className={`num-tabular cursor-pointer whitespace-nowrap rounded-[var(--radius-control)] px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors duration-[160ms] ease-[cubic-bezier(0.2,0,0,1)] ${
                     active
-                      ? 'bg-[var(--border-hairline)] font-medium text-[var(--text-primary)]'
+                      ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
@@ -1065,7 +1067,7 @@ export const CryptoSectorFlowCanvas = forwardRef<
           {tooltip && (
             <div
               data-testid="crypto-sankey-tooltip"
-              className="pointer-events-none absolute z-30 w-[224px] border border-[var(--border-strong)] bg-[var(--bg-surface)]/96 px-3 py-2 font-mono text-[10px] tabular-nums shadow-2xl"
+              className="surface-floating num-tabular pointer-events-none absolute z-30 w-[224px] rounded-[var(--radius-panel)] bg-[var(--bg-surface)]/96 px-3 py-2 font-mono text-[10px]"
               style={{ left: tooltip.x, top: tooltip.y }}
             >
               <div className="flex items-center justify-between gap-2">

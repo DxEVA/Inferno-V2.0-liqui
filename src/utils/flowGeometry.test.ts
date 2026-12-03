@@ -11,6 +11,8 @@ import {
   createParticlePool,
   evalCubicBezier,
   evalParticlePosition,
+  formatCompactMobilePrice,
+  FUNDING_POLE_PILLAR_IDS,
   isPathHighlighted,
   PARTICLE_POOL_SIZE,
   RIGHT_POLE_PILLAR_IDS,
@@ -160,3 +162,96 @@ test('path highlighting isolates connected paths for selected anchor', () => {
   // Selecting core highlights all paths
   assert.ok(paths.every((p) => isPathHighlighted(p, 'net-liquidity-core')));
 });
+
+test('vertical mobile cascade (< 640px) builds non-crossing vertical S-curves with exact control points', () => {
+  const layout = computeStageLayout(390, 470);
+  assert.equal(layout.isVertical, true);
+  assert.deepEqual([...FUNDING_POLE_PILLAR_IDS], ['usd-cash', 'sovereign-bonds']);
+
+  const paths = buildFlowPaths(layout, { ...BASELINE_Z });
+  assert.equal(paths.length, 6);
+
+  for (const path of paths) {
+    const { p0, cp1, cp2, p3 } = path.curve;
+    const dy = p3.y - p0.y;
+    assert.ok(dy > 0, `Vertical curve ${path.id} must flow downward (dy=${dy})`);
+    assert.equal(cp1.x, p0.x, `cp1.x must align vertically with p0.x on ${path.id}`);
+    assert.equal(cp2.x, p3.x, `cp2.x must align vertically with p3.x on ${path.id}`);
+    assert.ok(Math.abs(cp1.y - (p0.y + dy * 0.55)) < 1e-6);
+    assert.ok(Math.abs(cp2.y - (p3.y - dy * 0.55)) < 1e-6);
+  }
+
+  // Funding -> Core curves never cross horizontally across t in [0, 1]
+  const usdPath = paths[0];
+  const bondsPath = paths[1];
+  for (let i = 0; i <= 20; i++) {
+    const t = i / 20;
+    assert.ok(
+      evalCubicBezier(usdPath.curve, t).x < evalCubicBezier(bondsPath.curve, t).x,
+      `Funding vertical curves crossed at t=${t}`
+    );
+  }
+
+  // Core -> Destinations 4 curves never cross horizontally across t in [0, 1]
+  const eqPath = paths[2];
+  const goldPath = paths[3];
+  const metalsPath = paths[4];
+  const cryptoPath = paths[5];
+  for (let i = 0; i <= 20; i++) {
+    const t = i / 20;
+    const xEq = evalCubicBezier(eqPath.curve, t).x;
+    const xGold = evalCubicBezier(goldPath.curve, t).x;
+    const xMet = evalCubicBezier(metalsPath.curve, t).x;
+    const xCry = evalCubicBezier(cryptoPath.curve, t).x;
+    assert.ok(
+      xEq < xGold && xGold < xMet && xMet < xCry,
+      `Destination vertical curves crossed at t=${t}`
+    );
+  }
+
+  // Vertical particle lane spread offsets strictly along X and converges to 0 at endpoints
+  const midBase = evalCubicBezier(cryptoPath.curve, 0.5);
+  const midSpread = evalParticlePosition(cryptoPath.curve, 0.5, 20, true);
+  assert.ok(Math.abs(midSpread.y - midBase.y) < 1e-6);
+  assert.ok(Math.abs(midSpread.x - (midBase.x + 9)) < 1e-6);
+  const startSpread = evalParticlePosition(cryptoPath.curve, 0, 20, true);
+  const endSpread = evalParticlePosition(cryptoPath.curve, 1, 20, true);
+  assert.ok(Math.abs(startSpread.x - cryptoPath.curve.p0.x) < 1e-6);
+  assert.ok(Math.abs(endSpread.x - cryptoPath.curve.p3.x) < 1e-6);
+});
+
+test('vertical mobile hitboxes are touch-friendly (>= 44px) and mutually non-overlapping', () => {
+  for (const width of [360, 375, 390, 430]) {
+    const layout = computeStageLayout(width, 470);
+    const entries = Object.entries(layout.anchors);
+    for (const [id, anchor] of entries) {
+      const box = anchor.hitbox;
+      assert.ok(box.height >= 44, `${id} hitbox too short at width ${width}: ${box.height}`);
+      assert.ok(box.width >= 60, `${id} hitbox too narrow at width ${width}: ${box.width}`);
+      assert.ok(box.left >= 0 && box.left + box.width <= width, `${id} hitbox clips horizontally at width ${width}`);
+      assert.ok(box.top >= 0 && box.top + box.height <= 470, `${id} hitbox clips vertically at width ${width}`);
+    }
+
+    for (let i = 0; i < entries.length; i++) {
+      for (let j = i + 1; j < entries.length; j++) {
+        const [idA, a] = entries[i];
+        const [idB, b] = entries[j];
+        const overlapsX = a.hitbox.left < b.hitbox.left + b.hitbox.width && a.hitbox.left + a.hitbox.width > b.hitbox.left;
+        const overlapsY = a.hitbox.top < b.hitbox.top + b.hitbox.height && a.hitbox.top + a.hitbox.height > b.hitbox.top;
+        assert.ok(!(overlapsX && overlapsY), `Hitboxes overlapped at width ${width}: ${idA} vs ${idB}`);
+      }
+    }
+  }
+});
+
+test('formatCompactMobilePrice formats mobile pillar prices without truncation', () => {
+  assert.equal(formatCompactMobilePrice(59120, '$59,120'), '$59.1K');
+  assert.equal(formatCompactMobilePrice(94860, '$94,860'), '$94.9K');
+  assert.equal(formatCompactMobilePrice(3654.4, '$3,654.40'), '$3,654');
+  assert.equal(formatCompactMobilePrice(598.42, '$598.42'), '$598.4');
+  assert.equal(formatCompactMobilePrice(103.42, '103.42'), '103.42');
+  assert.equal(formatCompactMobilePrice(28.3, '$28.30'), '$28.30');
+  assert.equal(formatCompactMobilePrice(94.15, '$94.15'), '$94.15');
+  assert.equal(formatCompactMobilePrice(0, 'Awaiting'), 'Awaiting');
+});
+

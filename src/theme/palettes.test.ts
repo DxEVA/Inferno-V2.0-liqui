@@ -99,20 +99,36 @@ describe('Dual Editorial Theme Engine & Responsive Layout Geometry', () => {
     assert.equal(lightCal.colorTheme, 'light');
   });
 
-  it('computes non-overlapping compact mobile geometry (< 640px) while preserving desktop geometry', () => {
-    const mobile = computeStageLayout(375, 340);
-    assert.ok(mobile.coreCenter.x > 0 && mobile.coreCenter.x < 375);
-    assert.ok(mobile.coreCenter.y > 0 && mobile.coreCenter.y < 340);
+  it('computes non-overlapping vertical mobile cascade (< 640px) while preserving desktop horizontal geometry', () => {
+    const mobile = computeStageLayout(390, 470);
+    assert.equal(mobile.isVertical, true);
+    assert.equal(mobile.fundingHeaderY, 16);
+    assert.equal(mobile.destinationsHeaderY, 470 - 94);
+    assert.ok(Math.abs(mobile.coreCenter.x - 195) < 0.01);
+    assert.ok(Math.abs(mobile.coreCenter.y - 470 * 0.44) < 0.01);
     assert.ok(mobile.coreRadius >= 34 && mobile.coreRadius <= 44);
-    for (const [id, anchor] of Object.entries(mobile.anchors)) {
-      assert.ok(anchor.x > 0 && anchor.x < 375, `${id} x out of mobile bounds`);
-      assert.ok(anchor.y > 0 && anchor.y < 340, `${id} y out of mobile bounds`);
-    }
-    // Left and right anchors stay inside viewport width without overlapping the center core
-    assert.ok(mobile.leftAnchorX >= 8 && mobile.leftAnchorX + mobile.leftAnchorWidth < mobile.coreCenter.x);
-    assert.ok(mobile.rightBarX > mobile.coreCenter.x && mobile.rightBarX + mobile.rightAnchorWidth <= 375);
 
+    // Top row funding anchors sit above center core; bottom destination anchors sit below center core
+    const topIds = ['usd-cash', 'sovereign-bonds'] as const;
+    const bottomIds = ['equities', 'gold', 'ind-metals', 'crypto'] as const;
+    for (const id of topIds) {
+      const a = mobile.anchors[id];
+      assert.ok(a.bottomAnchorY !== undefined && a.bottomAnchorY < mobile.coreCenter.y - mobile.coreRadius);
+      assert.equal(a.barWidth, 36);
+      assert.ok(a.hitbox.left >= 0 && a.hitbox.left + a.hitbox.width <= 390);
+      assert.ok(a.hitbox.top >= 0 && a.hitbox.top + a.hitbox.height <= 470);
+    }
+    for (const id of bottomIds) {
+      const a = mobile.anchors[id];
+      assert.ok(a.topAnchorY !== undefined && a.topAnchorY > mobile.coreCenter.y + mobile.coreRadius);
+      assert.equal(a.barWidth, 32);
+      assert.ok(a.hitbox.left >= 0 && a.hitbox.left + a.hitbox.width <= 390);
+      assert.ok(a.hitbox.top >= 0 && a.hitbox.top + a.hitbox.height <= 470);
+    }
+
+    // Desktop (>= 640px) preserves exact horizontal 3-column topology
     const desktop = computeStageLayout(1380, 510);
+    assert.equal(desktop.isVertical, false);
     assert.ok(desktop.coreRadius >= 64 && desktop.coreRadius <= 82);
     assert.ok(desktop.rightBarX > desktop.coreCenter.x + 250);
     assert.ok(desktop.leftAnchorWidth >= 178 && desktop.rightAnchorWidth >= 188);

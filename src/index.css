@@ -19,26 +19,42 @@
   --chart-grid: #151820;
   --map-night-dot: #232834;
   --map-sunlit-dot: #1E6B8C;
+
+  /* Concentric Border Radius System (outer = inner + padding) */
+  --radius-panel: 10px;
+  --radius-control: 6px;
+  --radius-chip: 4px;
+
+  /* Achromatic Floating Elevation (Dark) */
+  --floating-outline: 1px solid oklch(1 0 0 / 0.08);
+  --floating-shadow: 0 1px 2px oklch(0 0 0 / 0.45), 0 12px 32px -8px oklch(0 0 0 / 0.65);
+
+  /* Standardized tactile motion easing */
+  --ease-tactile: cubic-bezier(0.2, 0, 0, 1);
 }
 
 [data-theme="light"] {
   color-scheme: light;
-  --bg-app: #F8F9FB;
-  --bg-surface: #FFFFFF;
-  --bg-subtle: #F1F3F6;
+  --bg-app: oklch(0.982 0.003 247);
+  --bg-surface: oklch(1 0 0);
+  --bg-subtle: oklch(0.958 0.005 247);
   --bg-elevated: #E9EDF3;
   --border-hairline: #E2E6ED;
   --border-strong: #CBD5E1;
   --text-primary: #0F172A;
   --text-secondary: #334155;
   --text-muted: #64748B;
-  --accent-inflow: #059669;
-  --accent-outflow: #E11D48;
-  --accent-macro: #B45309;
+  --accent-inflow: oklch(0.55 0.16 160);
+  --accent-outflow: oklch(0.55 0.21 18);
+  --accent-macro: oklch(0.58 0.14 72);
   --canvas-guide: rgba(15, 23, 42, 0.09);
   --chart-grid: #E5E7EB;
   --map-night-dot: #CBD5E1;
   --map-sunlit-dot: #0284C7;
+
+  /* Achromatic Floating Elevation (Light) */
+  --floating-outline: 1px solid oklch(0 0 0 / 0.08);
+  --floating-shadow: 0 1px 2px oklch(0 0 0 / 0.06), 0 12px 28px -8px oklch(0 0 0 / 0.12);
 }
 
 @layer base {
@@ -55,10 +71,28 @@
   .font-mono {
     font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="button"]:focus-visible {
+    outline: 2px solid var(--accent-macro);
+    outline-offset: 2px;
+  }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+.tabular-nums,
+.num-tabular {
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+
+/* Achromatic Floating Surface Utility */
+.surface-floating {
+  outline: var(--floating-outline);
+  box-shadow: var(--floating-shadow);
 }
 
 .no-scrollbar {
@@ -82,10 +116,90 @@
 
 ::-webkit-scrollbar-thumb {
   background: var(--border-hairline);
+  border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--border-strong);
+}
+
+/* Blur-Scale Tactile Icon Morph (static on initial mount; animates only after user toggle) */
+.icon-morph-stack {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.icon-morph-layer {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform, opacity, filter;
+}
+
+.icon-morph-stack[data-animated="true"] .icon-morph-layer {
+  transition:
+    transform 180ms var(--ease-tactile),
+    opacity 180ms var(--ease-tactile),
+    filter 180ms var(--ease-tactile);
+}
+
+.icon-morph-layer[data-active="true"] {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0px);
+}
+
+.icon-morph-layer[data-active="false"] {
+  opacity: 0;
+  transform: scale(0.25);
+  filter: blur(4px);
+  pointer-events: none;
+}
+
+/* Quiet Live Tick Luminance Pulse (220ms, zero layout shift) */
+@keyframes tick-flash-up {
+  0% {
+    color: var(--accent-inflow);
+  }
+  100% {
+    color: inherit;
+  }
+}
+
+@keyframes tick-flash-down {
+  0% {
+    color: var(--accent-outflow);
+  }
+  100% {
+    color: inherit;
+  }
+}
+
+.tick-flash-up {
+  animation: tick-flash-up 220ms var(--ease-tactile) both;
+}
+
+.tick-flash-down {
+  animation: tick-flash-down 220ms var(--ease-tactile) both;
+}
+
+/* Quiet non-jarring pulse shimmer for chart pair switching */
+@keyframes chart-sync-shimmer {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+.chart-sync-shimmer {
+  animation: chart-sync-shimmer 1.1s ease-in-out infinite;
 }
 
 @keyframes whale-tape-scroll {
@@ -131,11 +245,15 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .whale-tape-track {
+  .whale-tape-track,
+  .tick-flash-up,
+  .tick-flash-down,
+  .chart-sync-shimmer {
     animation: none;
   }
 
-  .odometer-strip {
+  .odometer-strip,
+  .icon-morph-stack[data-animated="true"] .icon-morph-layer {
     transition: none;
   }
 }

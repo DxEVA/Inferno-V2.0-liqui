@@ -408,7 +408,7 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
       {/* Top 4-Tab Hairline Switcher: [ EXECUTE ] | [ BOOK ] | [ LEDGER ] | [ LAB ] */}
       <div className="flex items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5">
         <div
-          className="inline-flex items-center border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5"
+          className="inline-flex items-center gap-0.5 rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
           role="tablist"
           aria-label="Execution sidebar views"
         >
@@ -437,9 +437,9 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
                 aria-selected={active}
                 data-testid={`sidebar-tab-${tab.id.toLowerCase()}`}
                 onClick={() => setActiveTab(tab.id)}
-                className={`min-h-[34px] cursor-pointer px-2 py-1 font-mono text-[9.5px] tracking-[0.05em] transition-colors lg:min-h-0 ${
+                className={`min-h-[34px] cursor-pointer rounded-[var(--radius-control)] px-2 py-1 font-mono text-[9.5px] tracking-[0.05em] transition-colors duration-[160ms] ease-[cubic-bezier(0.2,0,0,1)] lg:min-h-0 ${
                   active
-                    ? 'bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                 }`}
               >
@@ -1163,7 +1163,10 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
                 )}
                 <span className="shrink-0">CATALYSTS ({catalysts.slice(0, 5).length})</span>
                 {!catalystsOpen && catalysts[0] && (
-                  <span className="truncate font-sans text-[10px] font-normal tracking-normal text-[var(--text-secondary)]">
+                  <span
+                    title={catalysts[0].title}
+                    className="truncate font-sans text-[10px] font-normal tracking-normal text-[var(--text-secondary)]"
+                  >
                     · {catalysts[0].title}
                   </span>
                 )}
@@ -1191,8 +1194,9 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
                       href={item.url}
                       target="_blank"
                       rel="noopener noreferrer"
+                      title={item.title}
                       data-testid={`catalyst-item-${idx}`}
-                      className="block px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-surface)]"
+                      className="block px-2.5 py-1.5 transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-[var(--bg-surface)]"
                     >
                       <div className="flex items-start justify-between gap-1.5 text-[10.5px] leading-snug text-[var(--text-primary)]">
                         <span className="min-w-0 break-words">{item.title}</span>

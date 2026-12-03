@@ -36,10 +36,15 @@ import {
   type OpenCampaignSummary,
   type PaperLot,
 } from '../services/paperJournal';
+import {
+  resolveSpotlightVisualState,
+  type CanvasSpotlightLayer,
+} from '../quant/spotlight';
 import { useTheme } from '../context/ThemeContext';
 import { getCanvasTheme } from '../theme/palettes';
 import type { RebalanceCanvasLevels } from './InfernoLabPanel';
 
+export type { CanvasSpotlightLayer };
 export type VolumeProfileScope = '1000B' | 'VIEW';
 
 export interface InfernoOverlayVisibility {
@@ -80,6 +85,7 @@ interface InfernoQuantCanvasProps {
   g5PreviewHovered?: boolean;
   backtestTrades?: BacktestTrade[];
   pinnedRebalance?: RebalanceCanvasLevels | null;
+  spotlightLayer?: CanvasSpotlightLayer;
   onViewportRangeChange?: (range: { startIdx: number; endIdx: number }) => void;
 }
 
@@ -161,11 +167,19 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
   g5PreviewHovered = false,
   backtestTrades = [],
   pinnedRebalance = null,
+  spotlightLayer = 'NONE',
   onViewportRangeChange,
 }) => {
   const { theme } = useTheme();
   const themeRef = useRef(theme);
   themeRef.current = theme;
+
+  const spotlightRef = useRef<CanvasSpotlightLayer>(spotlightLayer);
+  spotlightRef.current = spotlightLayer;
+  const spotlightAnimRef = useRef<{ layer: CanvasSpotlightLayer; blend: number }>({
+    layer: 'NONE',
+    blend: 0,
+  });
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -378,6 +392,28 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
         pulseRef.current.bidPulse = Math.max(0, pulseRef.current.bidPulse - dt * 1.8);
         pulseRef.current.askPulse = Math.max(0, pulseRef.current.askPulse - dt * 1.8);
 
+        // Smooth 150ms Canvas Spotlight transition (zero React rerenders or chart remounts)
+        const targetSpotlight = spotlightRef.current;
+        const anim = spotlightAnimRef.current;
+        const step = dt / 0.15;
+        if (targetSpotlight !== 'NONE') {
+          anim.layer = targetSpotlight;
+          anim.blend = Math.min(1, anim.blend + step);
+        } else {
+          anim.blend = Math.max(0, anim.blend - step);
+          if (anim.blend <= 0.001) {
+            anim.layer = 'NONE';
+            anim.blend = 0;
+          }
+        }
+        const vpSpot = resolveSpotlightVisualState(anim.layer, 'VOLUME_PROFILE', anim.blend);
+        const gannSpot = resolveSpotlightVisualState(anim.layer, 'GANN', anim.blend);
+        const obSpot = resolveSpotlightVisualState(anim.layer, 'OB_FVG', anim.blend);
+        const riskSpot = resolveSpotlightVisualState(anim.layer, 'RISK_EM', anim.blend);
+        const cvdSpot = resolveSpotlightVisualState(anim.layer, 'CVD_MSS', anim.blend);
+        const aiTlSpot = resolveSpotlightVisualState(anim.layer, 'AI_TRENDLINE', anim.blend);
+        const aiSrSpot = resolveSpotlightVisualState(anim.layer, 'AI_SR', anim.blend);
+
         ctx.save();
         ctx.scale(dpr, dpr);
 
@@ -469,6 +505,8 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
 
         // 2. OVERLAY 2: Volume Profile (Left edge max width 14%, 80 bins, POC/VAH/VAL)
         if (state.overlays.volumeProfile && activeVolumeProfile && activeVolumeProfile.bins.length > 0) {
+          ctx.save();
+          ctx.globalAlpha = vpSpot.alpha;
           const vprof = activeVolumeProfile;
           const maxBinVol = Math.max(...vprof.bins.map((b) => b.volume), 1e-9);
           const maxBarWidth = plot.width * 0.14;
@@ -482,7 +520,7 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             if (barW < 0.5) continue;
 
             if (bin.index === vprof.pocBinIndex) {
-              ctx.fillStyle = `rgba(${macroRgb}, ${isLight ? 0.36 : 0.34})`;
+              ctx.fillStyle = `rgba(${macroRgb}, ${vpSpot.isHighlighted ? 0.58 : isLight ? 0.36 : 0.34})`;
             } else if (bin.inValueArea) {
               ctx.fillStyle = palette.vpBarVa;
             } else {
@@ -496,7 +534,11 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
           if (pocY >= plot.top && pocY <= plot.bottom) {
             ctx.save();
             ctx.strokeStyle = palette.macro;
-            ctx.lineWidth = 1;
+            ctx.lineWidth = 1 * vpSpot.lineWidthScale;
+            if (vpSpot.glowBlur > 0) {
+              ctx.shadowColor = palette.macro;
+              ctx.shadowBlur = vpSpot.glowBlur;
+            }
             ctx.setLineDash([5, 4]);
             ctx.beginPath();
             ctx.moveTo(plot.left, pocY);
@@ -574,10 +616,13 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
               lastLvnY = ly;
             }
           }
+          ctx.restore();
         }
 
         // 3. OVERLAY 3: Gann Square of 9 Harmonics (whisper-thin dotted gold lines)
         if (state.overlays.gannSq9 && state.gann && state.gann.levels.length > 0) {
+          ctx.save();
+          ctx.globalAlpha = gannSpot.alpha;
           let lastLabelY = -999;
           const visibleLevels = state.gann.levels
             .filter((lvl) => lvl.price >= bounds.minPrice && lvl.price <= bounds.maxPrice)
@@ -586,10 +631,14 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
           for (const lvl of visibleLevels) {
             const y = Math.round(priceToY(lvl.price, bounds, plot)) + 0.5;
             ctx.save();
-            ctx.strokeStyle = lvl.isConfluence
-              ? `rgba(${macroRgb}, ${isLight ? 0.85 : 0.78})`
+            ctx.strokeStyle = lvl.isConfluence || gannSpot.isHighlighted
+              ? `rgba(${macroRgb}, ${isLight ? 0.9 : 0.86})`
               : `rgba(${macroRgb}, ${isLight ? 0.52 : 0.45})`;
-            ctx.lineWidth = 1;
+            ctx.lineWidth = 1 * gannSpot.lineWidthScale;
+            if (gannSpot.glowBlur > 0) {
+              ctx.shadowColor = palette.macro;
+              ctx.shadowBlur = gannSpot.glowBlur;
+            }
             ctx.setLineDash([2, 3]);
             ctx.beginPath();
             ctx.moveTo(plot.left, y);
@@ -605,17 +654,20 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
               ctx.fillRect(plot.right - tw - 10, y - 13, tw + 8, 12);
               ctx.textAlign = 'right';
               ctx.textBaseline = 'bottom';
-              ctx.fillStyle = lvl.isConfluence
+              ctx.fillStyle = lvl.isConfluence || gannSpot.isHighlighted
                 ? palette.macro
                 : `rgba(${macroRgb}, ${isLight ? 0.84 : 0.72})`;
               ctx.fillText(tag, plot.right - 6, y - 2);
               lastLabelY = y;
             }
           }
+          ctx.restore();
         }
 
         // 4. OVERLAY 1: Institutional Order Blocks + Fair Value Gaps
         if (state.overlays.orderBlocks && state.orderBlocks) {
+          ctx.save();
+          ctx.globalAlpha = obSpot.alpha;
           const blocks = state.orderBlocks.blocks;
           for (const ob of blocks) {
             if (ob.status === 'INVALIDATED') continue;
@@ -638,14 +690,22 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
               ctx.fillStyle = isBull ? palette.obBullFill : palette.obBearFill;
               ctx.fillRect(xStart, yTop, xEnd - xStart, rectH);
 
-              ctx.strokeStyle = isBull ? palette.obBullStroke : palette.obBearStroke;
-              ctx.lineWidth = 1;
+              ctx.save();
+              ctx.strokeStyle = isBull
+                ? obSpot.isHighlighted ? palette.inflow : palette.obBullStroke
+                : obSpot.isHighlighted ? palette.outflow : palette.obBearStroke;
+              ctx.lineWidth = 1 * obSpot.lineWidthScale;
+              if (obSpot.glowBlur > 0) {
+                ctx.shadowColor = isBull ? palette.inflow : palette.outflow;
+                ctx.shadowBlur = obSpot.glowBlur;
+              }
               ctx.beginPath();
               ctx.moveTo(xStart, Math.round(yTop) + 0.5);
               ctx.lineTo(xEnd, Math.round(yTop) + 0.5);
               ctx.moveTo(xStart, Math.round(yBot) + 0.5);
               ctx.lineTo(xEnd, Math.round(yBot) + 0.5);
               ctx.stroke();
+              ctx.restore();
 
               // Micro-label OB
               if (xEnd - xStart > 28 && rectH >= 7) {
@@ -705,6 +765,7 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
               ctx.restore();
             }
           }
+          ctx.restore();
         }
 
         // 5. OHLC Candles (culled strictly to visible slice)
@@ -739,12 +800,14 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
           ctx.fillRect(Math.round(cx - halfBody), Math.round(top), bodyWidth, Math.ceil(bodyH));
         }
 
-        // 5b. Gate 5 Risk Geometry Soft Preview (active when g5Geometry fires or user hovers Gate 5 in EXECUTE tab)
+        // 5b. Gate 5 Risk Geometry Soft Preview (active when g5Geometry fires, hovered in EXECUTE tab, or Gate 5 spotlighted)
         const latestCandle = candleList[candleList.length - 1];
         if (
           state.g5Preview &&
-          (state.g5Preview.isLiveG5 || state.g5PreviewHovered)
+          (state.g5Preview.isLiveG5 || state.g5PreviewHovered || riskSpot.isHighlighted)
         ) {
+          ctx.save();
+          ctx.globalAlpha = riskSpot.alpha;
           const previewLines: Array<{
             label: string;
             price: number;
@@ -754,19 +817,19 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             {
               label: state.g5Preview.isLiveG5 ? 'G5 CE50' : 'PREVIEW ENTRY',
               price: state.g5Preview.entry,
-              stroke: `rgba(${macroRgb}, 0.68)`,
+              stroke: riskSpot.isHighlighted ? palette.macro : `rgba(${macroRgb}, 0.68)`,
               text: palette.macro,
             },
             {
               label: state.g5Preview.isLiveG5 ? 'G5 STOP' : 'PREVIEW STOP',
               price: state.g5Preview.stopLoss,
-              stroke: `rgba(${downRgb}, 0.62)`,
+              stroke: riskSpot.isHighlighted ? palette.outflow : `rgba(${downRgb}, 0.62)`,
               text: palette.outflow,
             },
             {
               label: state.g5Preview.isLiveG5 ? 'G5 TP1 POC' : 'PREVIEW TP1',
               price: state.g5Preview.tp1Poc,
-              stroke: `rgba(${upRgb}, 0.62)`,
+              stroke: riskSpot.isHighlighted ? palette.inflow : `rgba(${upRgb}, 0.62)`,
               text: palette.inflow,
             },
           ];
@@ -778,7 +841,11 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
 
             ctx.save();
             ctx.strokeStyle = pl.stroke;
-            ctx.lineWidth = 1;
+            ctx.lineWidth = 1 * riskSpot.lineWidthScale;
+            if (riskSpot.glowBlur > 0) {
+              ctx.shadowColor = pl.text;
+              ctx.shadowBlur = riskSpot.glowBlur;
+            }
             ctx.setLineDash([4, 4]);
             ctx.beginPath();
             ctx.moveTo(plot.left, py);
@@ -797,16 +864,19 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             ctx.textBaseline = 'bottom';
             ctx.fillText(tag, tagX, py - 1.5);
           }
+          ctx.restore();
         }
 
         // 5c. Live FIFO Open Position Lines (ENTRY dashed, STOP coral, TP emerald)
         const symbolOpenLots = state.openLots.filter((lot) => lot.symbol === state.symbol);
+        ctx.save();
+        ctx.globalAlpha = riskSpot.alpha;
         for (const lot of symbolOpenLots) {
           const entryY = Math.round(priceToY(lot.entryPrice, bounds, plot)) + 0.5;
           if (entryY >= plot.top && entryY <= plot.bottom) {
             ctx.save();
             ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.82)' : 'rgba(244, 245, 247, 0.88)';
-            ctx.lineWidth = 1.25;
+            ctx.lineWidth = 1.25 * riskSpot.lineWidthScale;
             ctx.setLineDash([5, 4]);
             ctx.beginPath();
             ctx.moveTo(plot.left, entryY);
@@ -929,7 +999,11 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
 
           ctx.save();
           ctx.strokeStyle = palette.macro;
-          ctx.lineWidth = 1.25;
+          ctx.lineWidth = 1.25 * riskSpot.lineWidthScale;
+          if (riskSpot.glowBlur > 0) {
+            ctx.shadowColor = palette.macro;
+            ctx.shadowBlur = riskSpot.glowBlur;
+          }
           ctx.setLineDash([2, 3]);
           ctx.beginPath();
           ctx.moveTo(plot.left, beY);
@@ -953,13 +1027,16 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
           ctx.textBaseline = 'bottom';
           ctx.fillText(beTag, tagX, beY - 2);
         }
+        ctx.restore();
 
-        // 5c-iii. Optional Keyless 1D / 1W Crypto Expected Move Envelope (default OFF, toggled via [ EM 1D/1W ])
+        // 5c-iii. Optional Keyless 1D / 1W Crypto Expected Move Envelope (toggled via [ EM 1D/1W ] or spotlighted on Gate 5)
         if (
-          state.overlays.expectedMove &&
+          (state.overlays.expectedMove || riskSpot.isHighlighted) &&
           state.expectedMove &&
           state.expectedMove.symbol === state.symbol
         ) {
+          ctx.save();
+          ctx.globalAlpha = riskSpot.alpha;
           const em = state.expectedMove;
           const y1dUp = priceToY(em.upper1d, bounds, plot);
           const y1dDn = priceToY(em.lower1d, bounds, plot);
@@ -1023,7 +1100,11 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             const ly = Math.round(line.y) + 0.5;
             ctx.save();
             ctx.strokeStyle = line.stroke;
-            ctx.lineWidth = 1;
+            ctx.lineWidth = 1 * riskSpot.lineWidthScale;
+            if (riskSpot.glowBlur > 0) {
+              ctx.shadowColor = palette.macro;
+              ctx.shadowBlur = riskSpot.glowBlur;
+            }
             ctx.setLineDash(line.dash);
             ctx.beginPath();
             ctx.moveTo(plot.left, ly);
@@ -1059,11 +1140,22 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             ctx.textBaseline = 'middle';
             ctx.fillText(emSummary, px + 5, py + 8);
           }
+          ctx.restore();
         }
 
         // 5d. Distinct Zero-Hallucination AI Annotation Layer (Trendlines, S/R, Pinned VP, Pinned OB/FVG)
         if (state.aiAnnotations && state.aiAnnotations.length > 0) {
           for (const ann of state.aiAnnotations) {
+            const annSpot =
+              ann.kind === 'TRENDLINE'
+                ? aiTlSpot
+                : ann.kind === 'SR'
+                  ? aiSrSpot
+                  : ann.kind === 'VP'
+                    ? vpSpot
+                    : obSpot;
+            ctx.save();
+            ctx.globalAlpha = annSpot.alpha;
             if (ann.kind === 'SR') {
               for (const lvl of ann.levels) {
                 if (lvl.bandTop < bounds.minPrice || lvl.bandBottom > bounds.maxPrice) continue;
@@ -1074,15 +1166,19 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
                 const isSupport = lvl.role === 'SUPPORT';
 
                 ctx.fillStyle = isSupport
-                  ? `rgba(${upRgb}, 0.10)`
-                  : `rgba(${downRgb}, 0.10)`;
+                  ? `rgba(${upRgb}, ${annSpot.isHighlighted ? 0.16 : 0.10})`
+                  : `rgba(${downRgb}, ${annSpot.isHighlighted ? 0.16 : 0.10})`;
                 ctx.fillRect(plot.left, yTop, plot.width, bandH);
 
                 ctx.save();
                 ctx.strokeStyle = isSupport
-                  ? `rgba(${upRgb}, 0.56)`
-                  : `rgba(${downRgb}, 0.56)`;
-                ctx.lineWidth = 1;
+                  ? annSpot.isHighlighted ? palette.inflow : `rgba(${upRgb}, 0.56)`
+                  : annSpot.isHighlighted ? palette.outflow : `rgba(${downRgb}, 0.56)`;
+                ctx.lineWidth = 1 * annSpot.lineWidthScale;
+                if (annSpot.glowBlur > 0) {
+                  ctx.shadowColor = isSupport ? palette.inflow : palette.outflow;
+                  ctx.shadowBlur = annSpot.glowBlur;
+                }
                 ctx.beginPath();
                 ctx.moveTo(plot.left, yMid);
                 ctx.lineTo(plot.right, yMid);
@@ -1209,7 +1305,11 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
 
               ctx.save();
               ctx.strokeStyle = lineColor;
-              ctx.lineWidth = 1.5;
+              ctx.lineWidth = 1.5 * annSpot.lineWidthScale;
+              if (annSpot.glowBlur > 0) {
+                ctx.shadowColor = lineColor;
+                ctx.shadowBlur = annSpot.glowBlur;
+              }
               ctx.beginPath();
               ctx.moveTo(x1, y1);
               ctx.lineTo(x2, y2);
@@ -1247,6 +1347,7 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
               ctx.textBaseline = 'middle';
               ctx.fillText(tag, pillX + 5, pillY + 7);
             }
+            ctx.restore();
           }
         }
 
@@ -1493,6 +1594,8 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
         ctx.restore(); // End plot clip
 
         // 8. Localized Right-Edge Wall Absorption Strip (@depth20@100ms, Top 10 Asks up / Top 10 Bids down in 6px bands)
+        ctx.save();
+        ctx.globalAlpha = cvdSpot.alpha;
         ctx.fillStyle = palette.bgWallStrip;
         ctx.fillRect(wallStripX, plot.top, WALL_STRIP_WIDTH, plot.height);
 
@@ -1505,8 +1608,9 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             ...top10Bids.map((b) => b.notionalUsd),
             1
           );
-          const bidAlphaBase = 0.28 + pulseRef.current.bidPulse * 0.55;
-          const askAlphaBase = 0.28 + pulseRef.current.askPulse * 0.55;
+          const spotlightBoost = cvdSpot.isHighlighted ? 0.25 : 0;
+          const bidAlphaBase = 0.28 + pulseRef.current.bidPulse * 0.55 + spotlightBoost;
+          const askAlphaBase = 0.28 + pulseRef.current.askPulse * 0.55 + spotlightBoost;
 
           // Anchor directly at the live price pixel (clamped cleanly inside plot bounds)
           const rawLiveY = priceToY(latestCandle.close, bounds, plot);
@@ -1525,7 +1629,7 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             const clippedH = Math.max(1, Math.min(plot.bottom, bandTop + BAND_HEIGHT) - clippedTop);
             const strength = Math.min(1, lvl.notionalUsd / maxNotional);
             const w = Math.max(2, strength * WALL_STRIP_WIDTH);
-            const alpha = Math.min(0.95, askAlphaBase + strength * 0.45);
+            const alpha = Math.min(0.98, askAlphaBase + strength * 0.45);
             ctx.fillStyle = `rgba(${downRgb}, ${alpha.toFixed(2)})`;
             ctx.fillRect(wallStripX + (WALL_STRIP_WIDTH - w), clippedTop, w, clippedH);
           });
@@ -1538,7 +1642,7 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             const clippedH = Math.max(1, Math.min(plot.bottom, bandTop + BAND_HEIGHT) - clippedTop);
             const strength = Math.min(1, lvl.notionalUsd / maxNotional);
             const w = Math.max(2, strength * WALL_STRIP_WIDTH);
-            const alpha = Math.min(0.95, bidAlphaBase + strength * 0.45);
+            const alpha = Math.min(0.98, bidAlphaBase + strength * 0.45);
             ctx.fillStyle = `rgba(${upRgb}, ${alpha.toFixed(2)})`;
             ctx.fillRect(wallStripX + (WALL_STRIP_WIDTH - w), clippedTop, w, clippedH);
           });
@@ -1547,6 +1651,19 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
           ctx.fillStyle = palette.macro;
           ctx.fillRect(wallStripX, Math.round(anchorY), WALL_STRIP_WIDTH, 1);
         }
+
+        // Gate 4 CVD_MSS spotlight: softly pulse the Wall Absorption strip border
+        if (cvdSpot.isHighlighted && anim.blend > 0.01) {
+          const pulseWave = 0.55 + 0.45 * Math.sin(now * 0.009);
+          ctx.save();
+          ctx.strokeStyle = `rgba(${macroRgb}, ${(0.85 * pulseWave * anim.blend).toFixed(3)})`;
+          ctx.lineWidth = 1.5;
+          ctx.shadowColor = palette.macro;
+          ctx.shadowBlur = 8 * anim.blend;
+          ctx.strokeRect(wallStripX + 0.5, plot.top + 0.5, WALL_STRIP_WIDTH - 1, plot.height - 1);
+          ctx.restore();
+        }
+        ctx.restore();
 
         // 9. Right Price Axis Tags for POC / VAH / VAL + Live Price Badge + Crosshair Price Badge
         if (state.overlays.volumeProfile && activeVolumeProfile) {
@@ -1974,6 +2091,7 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
       data-visible-bars={visibleBarsAttr}
       data-vp-scope={volumeProfileScope}
       data-ai-annotations-count={aiAnnotations.length}
+      data-spotlight={spotlightLayer}
       className="relative flex h-[52dvh] min-h-[340px] flex-1 select-none overflow-hidden bg-[var(--bg-app)] lg:h-full lg:min-h-[480px]"
     >
       <canvas
@@ -1990,7 +2108,9 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
       {/* Top-Left Crosshair OHLCV + ATR(14) + Hurst H_t Readout */}
       <div
         data-testid="inferno-canvas-hud"
-        className="pointer-events-none absolute top-2 left-2 z-10 flex max-w-[calc(100%-100px)] flex-wrap items-center gap-x-2 gap-y-0.5 bg-[var(--bg-app)]/88 px-2 py-1 font-mono text-[9.5px] tabular-nums sm:left-3 sm:gap-x-3 sm:gap-y-1 sm:text-[10.5px]"
+        className={`num-tabular pointer-events-none absolute top-2 left-2 z-10 flex max-w-[calc(100%-100px)] flex-wrap items-center gap-x-2 gap-y-0.5 rounded-[var(--radius-chip)] bg-[var(--bg-app)]/88 px-2 py-1 font-mono text-[9.5px] sm:left-3 sm:gap-x-3 sm:gap-y-1 sm:text-[10.5px] ${
+          loading ? 'chart-sync-shimmer' : ''
+        }`}
       >
         <span className="font-semibold text-[var(--text-primary)]">
           {symbol} · {interval}

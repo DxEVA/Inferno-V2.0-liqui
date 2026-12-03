@@ -16,7 +16,7 @@ export const OdometerNumber: React.FC<OdometerNumberProps> = ({ value, className
   const chars = Array.from(value);
 
   return (
-    <span className={`inline-flex items-baseline font-mono tabular-nums ${className}`}>
+    <span className={`num-tabular inline-flex items-baseline font-mono tabular-nums ${className}`}>
       <span className="sr-only">{value}</span>
       <span aria-hidden="true" className="inline-flex items-baseline leading-[1.2em]">
         {chars.map((char, index) => {

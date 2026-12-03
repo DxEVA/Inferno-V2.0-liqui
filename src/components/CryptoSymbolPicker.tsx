@@ -94,14 +94,14 @@ export const CryptoSymbolPicker: React.FC<CryptoSymbolPickerProps> = ({
         aria-expanded={open}
         aria-haspopup="listbox"
         data-testid="all-crypto-picker-trigger"
-        className={`inline-flex min-h-[32px] cursor-pointer items-center gap-1 whitespace-nowrap border px-2 py-0.5 font-mono text-[10px] tracking-[0.04em] transition-colors lg:min-h-0 ${
+        className={`inline-flex min-h-[32px] cursor-pointer items-center gap-1 whitespace-nowrap rounded-[var(--radius-control)] border px-2 py-0.5 font-mono text-[10px] tracking-[0.04em] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] lg:min-h-0 ${
           open
             ? 'border-[var(--accent-macro)]/60 bg-[var(--bg-elevated)] text-[var(--accent-macro)]'
             : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
         }`}
       >
         <span>+ ALL CRYPTO</span>
-        <ChevronDown className="h-3 w-3" />
+        <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
       </button>
 
       {open && (
@@ -118,7 +118,7 @@ export const CryptoSymbolPicker: React.FC<CryptoSymbolPickerProps> = ({
                 }
               : undefined
           }
-          className="fixed z-50 w-[310px] max-w-[calc(100vw-16px)] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl"
+          className="surface-floating fixed z-50 w-[310px] max-w-[calc(100vw-16px)] overflow-hidden rounded-[var(--radius-panel)] bg-[var(--bg-surface)]"
         >
           {/* Search Input Header */}
           <div className="flex items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-2">

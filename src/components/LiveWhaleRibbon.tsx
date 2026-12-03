@@ -71,7 +71,7 @@ export const LiveWhaleRibbon: React.FC<LiveWhaleRibbonProps> = ({ prints, thresh
       data-paused={paused ? 'true' : 'false'}
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
-      className="relative flex h-[32px] w-full shrink-0 items-center overflow-hidden border-y border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 select-none sm:px-6"
+      className="num-tabular relative flex h-[32px] w-full shrink-0 items-center overflow-hidden border-y border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 select-none md:px-4"
     >
       {/* Left Fixed Tape Label */}
       <div className="z-10 flex shrink-0 items-center gap-2.5 bg-[var(--bg-subtle)] pr-2.5 sm:gap-3 sm:pr-3">

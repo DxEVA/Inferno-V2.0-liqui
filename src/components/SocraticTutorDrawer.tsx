@@ -1,5 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ArrowUp, Check, Copy, RotateCcw, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  RotateCcw,
+  X,
+} from 'lucide-react';
 import { parseOfflineChartCommands } from '../quant/chartAnnotations';
 import {
   generateOfflineCraneSocraticReply,
@@ -7,7 +17,12 @@ import {
   type CraneAuditCardData,
   type CraneRadarTableData,
 } from '../quant/craneAuditRunner';
+import {
+  toolNameToSpotlightLayer,
+  type CanvasSpotlightLayer,
+} from '../quant/spotlight';
 import type { GateStatus, InfernoInterval } from '../quant/types';
+import { MorphIconToggle } from './MorphIconToggle';
 import { formatCryptoPrice } from '../services/cryptoUniverse';
 import {
   buildMemoryTraceEntry,
@@ -56,6 +71,7 @@ interface SocraticTutorDrawerProps {
     calls: TutorToolCallItem[]
   ) => Promise<TutorToolExecutionBundle> | TutorToolExecutionBundle;
   onLoadSymbolOnDesk?: (symbol: string, interval?: InfernoInterval) => void;
+  onSpotlightChange?: (layer: CanvasSpotlightLayer) => void;
 }
 
 const STARTER_CHIPS = [
@@ -506,20 +522,38 @@ const TutorTraceBlock: React.FC<{
         onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={expanded}
         data-testid="tutor-trace-toggle"
-        className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-left font-mono text-[11px] leading-tight tabular-nums text-[var(--text-primary)] transition-colors hover:border-[var(--accent-macro)]"
+        className="num-tabular flex w-full cursor-pointer flex-wrap items-center justify-between gap-1.5 rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-left font-mono text-[11px] leading-tight text-[var(--text-primary)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:border-[var(--accent-macro)]"
       >
-        <span className="min-w-0 break-words">
-          <span className="text-[var(--accent-macro)]">{expanded ? '▾' : '▸'}</span>{' '}
-          <span className="font-semibold">TRACE</span> · {steps} {steps === 1 ? 'step' : 'steps'} ·{' '}
-          {toolCount} {toolCount === 1 ? 'tool' : 'tools'} · {totalMs}ms ·{' '}
+        <span className="inline-flex min-w-0 flex-wrap items-center gap-1 break-words">
+          <MorphIconToggle
+            active={expanded}
+            sizeClassName="h-3 w-3 text-[var(--accent-macro)]"
+            primary={<ChevronRight className="h-3 w-3" strokeWidth={1.75} />}
+            secondary={<ChevronDown className="h-3 w-3" strokeWidth={1.75} />}
+          />
+          <span className="font-semibold">TRACE</span>
+          <span>
+            · {steps} {steps === 1 ? 'step' : 'steps'} · {toolCount}{' '}
+            {toolCount === 1 ? 'tool' : 'tools'} · {totalMs}ms ·
+          </span>
           <span
             className={
               verified
-                ? 'font-semibold text-[var(--accent-inflow)]'
-                : 'font-semibold text-[var(--accent-macro)]'
+                ? 'inline-flex items-center gap-0.5 font-semibold text-[var(--accent-inflow)]'
+                : 'inline-flex items-center gap-0.5 font-semibold text-[var(--accent-macro)]'
             }
           >
-            {verified ? '✓ VERIFIED' : '⚠ CHECK'}
+            {verified ? (
+              <>
+                <Check className="h-3 w-3 shrink-0" strokeWidth={1.9} aria-hidden="true" />
+                <span>VERIFIED</span>
+              </>
+            ) : (
+              <>
+                <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>CHECK</span>
+              </>
+            )}
           </span>
         </span>
         {totalTokens !== null && totalTokens > 0 && (
@@ -540,7 +574,7 @@ const TutorTraceBlock: React.FC<{
       {expanded && (
         <div
           data-testid="tutor-trace-panel"
-          className="mt-1.5 max-h-[240px] overflow-y-auto rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2 font-mono text-[11px] leading-snug tabular-nums text-[var(--text-secondary)]"
+          className="num-tabular mt-1.5 max-h-[240px] overflow-y-auto rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2 font-mono text-[11px] leading-snug text-[var(--text-secondary)]"
         >
           <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--border-hairline)]/70 pb-1 text-[9.5px] text-[var(--text-muted)]">
             <span>
@@ -553,19 +587,17 @@ const TutorTraceBlock: React.FC<{
               type="button"
               onClick={(e) => void handleCopyTrace(e)}
               data-testid="tutor-copy-trace"
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-primary)] transition-colors hover:border-[var(--accent-macro)]"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[var(--radius-chip)] border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-primary)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:border-[var(--accent-macro)]"
             >
-              {copied ? (
-                <>
-                  <Check className="h-2.5 w-2.5 text-[var(--accent-inflow)]" />
-                  <span className="text-[var(--accent-inflow)]">Copied</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-2.5 w-2.5" />
-                  <span>Copy Trace</span>
-                </>
-              )}
+              <MorphIconToggle
+                active={copied}
+                sizeClassName="h-2.5 w-2.5"
+                primary={<Copy className="h-2.5 w-2.5" strokeWidth={1.75} />}
+                secondary={<Check className="h-2.5 w-2.5 text-[var(--accent-inflow)]" strokeWidth={2} />}
+              />
+              <span className={copied ? 'text-[var(--accent-inflow)]' : ''}>
+                {copied ? 'Copied' : 'Copy Trace'}
+              </span>
             </button>
           </div>
 
@@ -651,6 +683,7 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
   serverConfigured,
   onExecuteChartTools,
   onLoadSymbolOnDesk,
+  onSpotlightChange,
 }) => {
   const [draft, setDraft] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
@@ -1048,7 +1081,7 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
 
   const containerClassName = docked
     ? 'fixed inset-0 z-50 flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--bg-subtle)] md:static md:inset-auto md:z-auto md:h-full md:min-h-[460px] md:shrink-0 md:border-t md:border-[var(--border-hairline)] lg:w-[380px] lg:max-w-[34vw] lg:border-t-0 lg:border-l'
-    : `fixed inset-0 z-50 flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--bg-subtle)] shadow-2xl transition-transform duration-200 ease-out md:top-[56px] md:right-0 md:bottom-0 md:left-auto md:z-40 md:h-auto md:w-[400px] md:max-w-[92vw] md:border-l md:border-[var(--border-hairline)] ${
+    : `surface-floating fixed inset-0 z-50 flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--bg-subtle)] transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] md:top-[56px] md:right-0 md:bottom-0 md:left-auto md:z-40 md:h-auto md:w-[400px] md:max-w-[92vw] md:rounded-l-[var(--radius-panel)] md:border-l md:border-[var(--border-hairline)] ${
         open ? 'translate-x-0 visible' : 'pointer-events-none invisible translate-x-full'
       }`;
 
@@ -1299,12 +1332,40 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
               {m.executedTools && m.executedTools.length > 0 && (
                 <div
                   data-testid="tutor-tool-badge"
-                  className="mb-1.5 inline-flex flex-wrap items-center gap-1 border border-[var(--accent-macro)]/35 bg-[var(--bg-app)] px-1.5 py-0.5 font-mono text-[9px] tracking-[0.04em] text-[var(--accent-macro)]"
+                  className="mb-1.5 inline-flex flex-wrap items-center gap-1 rounded-[var(--radius-control)] border border-[var(--accent-macro)]/35 bg-[var(--bg-app)] px-1.5 py-0.5 font-mono text-[9px] tracking-[0.04em] text-[var(--accent-macro)]"
                 >
                   <span>TOOLS:</span>
-                  <span className="text-[var(--text-primary)]">
-                    {m.executedTools.map((t) => TOOL_DISPLAY_LABELS[t] ?? t).join(' · ')}
-                  </span>
+                  {m.executedTools.map((t, toolIdx) => {
+                    const targetLayer = toolNameToSpotlightLayer(t);
+                    const label = TOOL_DISPLAY_LABELS[t] ?? t;
+                    const spotlightable = targetLayer !== 'NONE';
+                    return (
+                      <React.Fragment key={`${t}-${toolIdx}`}>
+                        {toolIdx > 0 && (
+                          <span className="text-[var(--text-muted)]" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        {spotlightable ? (
+                          <button
+                            type="button"
+                            data-testid={`tutor-tool-chip-${t}`}
+                            data-spotlight-trigger={targetLayer}
+                            onMouseEnter={() => onSpotlightChange?.(targetLayer)}
+                            onMouseLeave={() => onSpotlightChange?.('NONE')}
+                            onFocus={() => onSpotlightChange?.(targetLayer)}
+                            onBlur={() => onSpotlightChange?.('NONE')}
+                            title={`Hover to spotlight ${label} on Inferno Desk chart`}
+                            className="cursor-pointer rounded-[var(--radius-chip)] px-1 py-px text-[var(--text-primary)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-macro)]"
+                          >
+                            {label}
+                          </button>
+                        ) : (
+                          <span className="text-[var(--text-primary)]">{label}</span>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
                 </div>
               )}
 
@@ -1336,9 +1397,10 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
               {m.role === 'mentor' && m.claimAudit && !m.claimAudit.verified && (
                 <div
                   data-testid="tutor-claim-audit-badge"
-                  className="mt-1.5 border border-[var(--accent-macro)]/35 bg-[var(--bg-app)] px-2 py-0.5 font-mono text-[9.5px] text-[var(--accent-macro)]"
+                  className="mt-1.5 inline-flex items-start gap-1.5 rounded-[var(--radius-chip)] border border-[var(--accent-macro)]/35 bg-[var(--bg-app)] px-2 py-0.5 font-mono text-[9.5px] text-[var(--accent-macro)]"
                 >
-                  ⚠ {m.claimAudit.note}
+                  <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{m.claimAudit.note}</span>
                 </div>
               )}
             </div>

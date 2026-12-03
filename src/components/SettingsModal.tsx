@@ -5,6 +5,7 @@ import type { FinnhubStatusSnapshot } from '../services/finnhubStream';
 import type { TrailContrast } from '../types/liquidity';
 import type { WhaleThresholds } from '../types/market';
 import type { AuditStatus, SystemAuditReport } from '../utils/systemAudit';
+import { MorphIconToggle } from './MorphIconToggle';
 
 interface SettingsModalProps {
   open: boolean;
@@ -203,7 +204,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="max-h-[90vh] w-full max-w-[520px] overflow-y-auto border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
+      <div className="surface-floating max-h-[90vh] w-full max-w-[520px] overflow-y-auto rounded-[var(--radius-panel)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
           <h2
@@ -235,7 +236,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </p>
             </div>
             <div
-              className="inline-flex shrink-0 border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5"
+              className="inline-flex shrink-0 gap-0.5 rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
               role="group"
               aria-label="Theme mode selector"
             >
@@ -244,13 +245,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 data-testid="settings-theme-dark"
                 aria-pressed={theme === 'dark'}
                 onClick={() => setTheme('dark')}
-                className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-control)] px-2.5 py-1 text-[11px] font-medium transition-colors duration-[160ms] ease-[cubic-bezier(0.2,0,0,1)] ${
                   theme === 'dark'
-                    ? 'bg-[var(--border-hairline)] text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <Moon className="h-3 w-3" />
+                <Moon className="h-3 w-3" strokeWidth={1.75} />
                 <span>Dark</span>
               </button>
               <button
@@ -258,13 +259,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 data-testid="settings-theme-light"
                 aria-pressed={theme === 'light'}
                 onClick={() => setTheme('light')}
-                className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-control)] px-2.5 py-1 text-[11px] font-medium transition-colors duration-[160ms] ease-[cubic-bezier(0.2,0,0,1)] ${
                   theme === 'light'
-                    ? 'bg-[var(--border-hairline)] text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <Sun className="h-3 w-3" />
+                <Sun className="h-3 w-3" strokeWidth={1.75} />
                 <span>Light</span>
               </button>
             </div>
@@ -700,19 +701,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="button"
                     onClick={() => void handleCopyAuditJson()}
                     data-testid="settings-copy-audit-json"
-                    className="inline-flex cursor-pointer items-center gap-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[9.5px] text-[var(--text-primary)] transition-colors hover:border-[var(--accent-macro)]/50 hover:text-[var(--accent-macro)]"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[9.5px] text-[var(--text-primary)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:border-[var(--accent-macro)]/50 hover:text-[var(--accent-macro)]"
                   >
-                    {auditCopied ? (
-                      <>
-                        <Check className="h-3 w-3 text-[var(--accent-inflow)]" />
-                        <span className="text-[var(--accent-inflow)]">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3 w-3" />
-                        <span>Copy Audit JSON</span>
-                      </>
-                    )}
+                    <MorphIconToggle
+                      active={auditCopied}
+                      sizeClassName="h-3 w-3"
+                      primary={<Copy className="h-3 w-3" strokeWidth={1.75} />}
+                      secondary={<Check className="h-3 w-3 text-[var(--accent-inflow)]" strokeWidth={2} />}
+                    />
+                    <span className={auditCopied ? 'text-[var(--accent-inflow)]' : ''}>
+                      {auditCopied ? 'Copied' : 'Copy Audit JSON'}
+                    </span>
                   </button>
                 </div>
 
