@@ -38,6 +38,7 @@ import {
   type InfernoOverlayVisibility,
   type VolumeProfileScope,
 } from './InfernoQuantCanvas';
+import { MobileInfernoControls } from './MobileInfernoControls';
 import type {
   ExecutionClass,
   OpenCampaignSummary,
@@ -411,10 +412,37 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
     <section
       aria-label="Inferno Desk Quantitative Execution Workspace"
       data-testid="inferno-desk-workspace"
-      className="flex flex-1 flex-col bg-[var(--bg-app)] px-3 py-2.5 md:px-4 md:py-3"
+      className="flex flex-1 flex-col bg-[var(--bg-app)] px-0 pt-0 pb-2.5 lg:px-4 lg:py-3"
     >
-      {/* Existing INFERNO V2.0 QUANT ENGINE Control Bar + 3 Overlay Toggles + VP Scope + Spread Precision */}
-      <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto no-scrollbar rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 lg:flex-wrap lg:overflow-visible">
+      {/* Mobile / Tablet (< 1024px) Zero-Scroll 1-Row Command Bar & Unified 6-Column Gate Matrix */}
+      <MobileInfernoControls
+        symbol={symbol}
+        interval={interval}
+        direction={direction}
+        onSymbolChange={onSymbolChange}
+        onIntervalChange={onIntervalChange}
+        onDirectionChange={onDirectionChange}
+        cryptoUniverse={cryptoUniverse}
+        overlays={overlays}
+        onToggleOverlay={toggleOverlay}
+        volumeProfileScope={volumeProfileScope}
+        onVolumeProfileScopeChange={setVolumeProfileScope}
+        currentPrice={currentPrice}
+        orderBook={orderBook}
+        craneStrike={craneStrike}
+        selectedGateIndex={selectedGateIndex}
+        onSelectGateIndex={setSelectedGateIndex}
+        showRawJson={showRawJson}
+        onToggleRawJson={() => setShowRawJson((prev) => !prev)}
+        expectedMove={expectedMove}
+        spotlightLayer={spotlightLayer}
+        onSpotlightChange={onSpotlightChange}
+        formatProofLabel={formatProofLabel}
+        formatMetricValue={formatMetricValue}
+      />
+
+      {/* Desktop (>= 1024px) INFERNO V2.0 QUANT ENGINE Control Bar — 100% Untouched */}
+      <div className="hidden items-center justify-between gap-2 rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 lg:flex lg:flex-wrap lg:overflow-visible">
         <div className="flex shrink-0 flex-nowrap items-center gap-2 lg:flex-wrap">
           <span className="whitespace-nowrap text-[10.5px] font-semibold tracking-[0.11em] text-[var(--accent-macro)]">
             INFERNO V2.0 QUANT ENGINE
@@ -667,17 +695,17 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
       {errorMessage && (
         <div
           role="alert"
-          className="mt-2 border border-[var(--accent-outflow)]/40 bg-[var(--bg-surface)] px-3.5 py-1.5 text-[11.5px] text-[var(--accent-outflow)]"
+          className="mx-3 mt-2 border border-[var(--accent-outflow)]/40 bg-[var(--bg-surface)] px-3.5 py-1.5 text-[11.5px] text-[var(--accent-outflow)] lg:mx-0"
         >
           {errorMessage}
         </div>
       )}
 
-      {/* Clickable GATE 0–GATE 5 + VERDICT Strip + JSON Peek Toggle */}
+      {/* Desktop (>= 1024px) Clickable GATE 0–GATE 5 + VERDICT Strip + JSON Peek Toggle — 100% Untouched */}
       {craneStrike && (
         <div
           data-testid="inferno-gates-strip"
-          className="mt-2.5 flex flex-nowrap gap-2 overflow-x-auto no-scrollbar lg:grid lg:grid-cols-[repeat(6,minmax(0,1fr))_minmax(150px,1.05fr)] lg:overflow-visible"
+          className="mt-2.5 hidden gap-2 lg:grid lg:grid-cols-[repeat(6,minmax(0,1fr))_minmax(150px,1.05fr)] lg:overflow-visible"
         >
           {craneStrike.gates.map((g) => {
             const isSelected = selectedGateIndex === g.gate;
@@ -775,11 +803,11 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Wrapped Gate Proof Drawer directly beneath Gate Strip (zero horizontal clipping) */}
+      {/* Desktop (>= 1024px) Wrapped Gate Proof Drawer directly beneath Gate Strip */}
       {selectedGate && (
         <div
           data-testid="gate-proof-bar"
-          className="mt-2 flex items-start justify-between gap-3 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2"
+          className="mt-2 hidden items-start justify-between gap-3 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2 lg:flex"
         >
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
             <span className="shrink-0 font-mono text-[10px] font-semibold tracking-[0.06em] text-[var(--accent-macro)]">
@@ -833,7 +861,7 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
 
       {/* Optional Collapsible Raw Telemetry JSON Peek */}
       {showRawJson && (
-        <div className="mt-2 border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+        <div className="mx-3 mt-2 border border-[var(--border-hairline)] bg-[var(--bg-surface)] lg:mx-0">
           <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-3.5 py-1.5">
             <span className="font-mono text-[10px] tracking-[0.08em] text-[var(--text-muted)]">
               RAW QUANT TELEMETRY JSON (COMPUTE-UNDER-VETO ACTIVE)
@@ -859,7 +887,7 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
       {/* Main Split Execution Workspace: Chart stays 100% visible & unclipped even when Tutor docks in right column */}
       <div
         data-testid="inferno-split-workspace"
-        className="mt-2 flex flex-1 flex-col border border-[var(--border-hairline)] lg:h-[calc(100vh-224px)] lg:min-h-[540px] lg:flex-row lg:overflow-hidden"
+        className="flex flex-1 flex-col border-b border-[var(--border-hairline)] lg:mt-2 lg:h-[calc(100vh-224px)] lg:min-h-[540px] lg:flex-row lg:overflow-hidden lg:border"
       >
         {/* LEFT: High-Performance 1,000-Candle HTML5 Canvas */}
         <div className="flex min-h-[340px] min-w-0 flex-1 flex-col border-b border-[var(--border-hairline)] lg:min-h-[460px] lg:border-r lg:border-b-0">
