@@ -33,6 +33,7 @@ import {
   generateOfflineToolSocraticReply,
   isRecoverableServerTutorError,
   isTutorTelemetrySynced,
+  parseOfflineGravityCommand,
   parseOfflineLedgerReportCommand,
   requestGeminiTutorReply,
   sanitizeApiKeyFromText,
@@ -100,6 +101,7 @@ const TOOL_DISPLAY_LABELS: Record<string, string> = {
   clear_annotations: 'Clear',
   run_crane_strike_audit: 'Crane Audit',
   scan_crane_radar: 'Crypto Radar',
+  inspect_derivatives_gravity: 'Derivatives Gravity',
   render_ledger_report: 'Ledger Report',
   query_trade_memory: 'Trade Memory',
   save_desk_lesson: 'Desk Lesson',
@@ -813,17 +815,21 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
       lower.includes('post mortem');
 
     const ledgerCommand = isReflectCommand ? null : parseOfflineLedgerReportCommand(promptText);
+    const gravityCommand =
+      isReflectCommand || ledgerCommand ? null : parseOfflineGravityCommand(promptText);
     const craneCommands =
-      isReflectCommand || ledgerCommand ? [] : parseOfflineCraneCommands(promptText);
+      isReflectCommand || ledgerCommand || gravityCommand ? [] : parseOfflineCraneCommands(promptText);
     const chartCommands =
-      !isReflectCommand && !ledgerCommand && craneCommands.length === 0
+      !isReflectCommand && !ledgerCommand && !gravityCommand && craneCommands.length === 0
         ? parseOfflineChartCommands(promptText)
         : [];
     const localCommands = ledgerCommand
       ? [ledgerCommand]
-      : craneCommands.length > 0
-        ? craneCommands
-        : chartCommands;
+      : gravityCommand
+        ? [gravityCommand]
+        : craneCommands.length > 0
+          ? craneCommands
+          : chartCommands;
 
     let reply: string;
     let executedTools: string[] | undefined;

@@ -33,6 +33,16 @@ import {
   type DailyOhlcBar,
 } from '../quant/expectedMove';
 import {
+  computeLiqHeatmap,
+  projectLongLiqPrice,
+  type OpenInterestHistPoint,
+} from '../quant/liqHeatmap';
+import {
+  computeBlack76Gamma,
+  computeOptionsGex,
+  type ParsedDeribitOption,
+} from '../quant/optionsGex';
+import {
   computeOpenCampaigns,
   createInitialPaperJournalState,
   executeFifoPaperOrder,
@@ -190,6 +200,12 @@ export interface SuiteGReport {
   checks: AuditCheckResult[];
 }
 
+export interface SuiteHReport {
+  status: AuditStatus;
+  sandboxMutatedLocalStorage: boolean;
+  checks: AuditCheckResult[];
+}
+
 export interface SystemAuditReport {
   status: AuditStatus;
   timestamp: string;
@@ -203,6 +219,7 @@ export interface SystemAuditReport {
     suiteE_memoryAndAgent: SuiteEReport;
     suiteF_attributionEmCatalysts: SuiteFReport;
     suiteG_durabilityAndPwa: SuiteGReport;
+    suiteH_derivativesGravity: SuiteHReport;
   };
 }
 
@@ -2017,7 +2034,227 @@ export async function runSuiteGDurabilityAndPwa(
 }
 
 /**
- * Orchestrates all 7 non-destructive system diagnostic suites and returns a structured JSON report.
+ * Suite H — Liquidation Heatmap & Options GEX Checks (Pure In-Memory, Zero Mutation):
+ * 1. Liq Sweep Decay Check: synthetic OI expansion + subsequent wick sweeping 50x long level;
+ *    assert swept 50x bucket decays by >= 85% while unswept 10x bucket stays intact.
+ * 2. Black-76 Gamma & Max Pain Check: synthetic 5-strike BTC options chain;
+ *    assert finite gamma > 0, exact maxPain strike, valid callWall & putWall.
+ * 3. Live `/api/options?currency=BTC` Check: HTTP 200 and non-zero active option strikes returned.
+ */
+export async function runSuiteHDerivativesGravity(
+  customFetch?: typeof fetch
+): Promise<SuiteHReport> {
+  const checks: AuditCheckResult[] = [];
+
+  // 1. Liq Sweep Decay Check
+  const baseTs = 1_710_000_000_000;
+  const stepMs = 15 * 60 * 1000;
+  const entryPrice = 100_000;
+  const long50xLiq = projectLongLiqPrice(entryPrice, 50); // 98,400
+  const long10xLiq = projectLongLiqPrice(entryPrice, 10); // 90,400
+
+  const makeCandles = (withSweepWick: boolean): Candle[] => {
+    const out: Candle[] = [];
+    for (let i = 0; i < 10; i++) {
+      const isSweepBar = withSweepWick && i === 6;
+      out.push({
+        openTime: baseTs + i * stepMs,
+        open: entryPrice,
+        high: i === 0 ? 105_000 : entryPrice + 300,
+        low: i === 0 ? 89_000 : isSweepBar ? long50xLiq - 250 : entryPrice - 300,
+        close: entryPrice,
+        volume: 1000,
+        closeTime: baseTs + (i + 1) * stepMs - 1,
+        isClosed: true,
+      });
+    }
+    return out;
+  };
+
+  const oiHist: OpenInterestHistPoint[] = [
+    { timestamp: baseTs + 1 * stepMs, sumOpenInterest: 1000, sumOpenInterestValue: 100_000_000 },
+    { timestamp: baseTs + 2 * stepMs, sumOpenInterest: 1500, sumOpenInterestValue: 150_000_000 },
+    { timestamp: baseTs + 3 * stepMs, sumOpenInterest: 1500, sumOpenInterestValue: 150_000_000 },
+  ];
+
+  const unsweptMap = computeLiqHeatmap({
+    symbol: 'BTCUSDT',
+    oiPeriod: '15m',
+    candles: makeCandles(false),
+    oiHist,
+    longShortHist: [{ timestamp: baseTs + 2 * stepMs, longShortRatio: 1.5 }],
+    takerHist: [{ timestamp: baseTs + 2 * stepMs, buySellRatio: 1.4 }],
+    spotPrice: entryPrice,
+    bucketCount: 80,
+  });
+
+  const sweptMap = computeLiqHeatmap({
+    symbol: 'BTCUSDT',
+    oiPeriod: '15m',
+    candles: makeCandles(true),
+    oiHist,
+    longShortHist: [{ timestamp: baseTs + 2 * stepMs, longShortRatio: 1.5 }],
+    takerHist: [{ timestamp: baseTs + 2 * stepMs, buySellRatio: 1.4 }],
+    spotPrice: entryPrice,
+    bucketCount: 80,
+  });
+
+  const findBucketUsd = (map: typeof unsweptMap, targetPrice: number): number => {
+    const b = map.buckets.find((row) => targetPrice >= row.priceLow && targetPrice <= row.priceHigh);
+    return b ? b.longLiqUsd : 0;
+  };
+
+  const usd50xBefore = findBucketUsd(unsweptMap, long50xLiq);
+  const usd50xAfter = findBucketUsd(sweptMap, long50xLiq);
+  const usd10xBefore = findBucketUsd(unsweptMap, long10xLiq);
+  const usd10xAfter = findBucketUsd(sweptMap, long10xLiq);
+
+  const decay50xPct =
+    usd50xBefore > 0 ? ((usd50xBefore - usd50xAfter) / usd50xBefore) * 100 : 0;
+  const retention10xPct = usd10xBefore > 0 ? (usd10xAfter / usd10xBefore) * 100 : 0;
+
+  const sweepDecayOk =
+    unsweptMap.available &&
+    sweptMap.available &&
+    usd50xBefore > 0 &&
+    usd10xBefore > 0 &&
+    decay50xPct >= 85 &&
+    retention10xPct >= 99;
+
+  checks.push({
+    name: 'liqSweepDecayCheck',
+    passed: sweepDecayOk,
+    details: {
+      long50xLiqPrice: long50xLiq,
+      long10xLiqPrice: long10xLiq,
+      usd50xBefore,
+      usd50xAfter,
+      decay50xPct: Number(decay50xPct.toFixed(2)),
+      usd10xBefore,
+      usd10xAfter,
+      retention10xPct: Number(retention10xPct.toFixed(2)),
+    },
+  });
+
+  // 2. Black-76 Gamma & Max Pain Check (Synthetic 5-strike BTC options chain)
+  const syntheticNow = 1_710_000_000_000;
+  const expiry14d = syntheticNow + 14 * 86400 * 1000;
+  const spotBtc = 90_000;
+  const sampleGamma = computeBlack76Gamma(spotBtc, 90_000, 14 / 365, 0.55);
+
+  const syntheticContracts: ParsedDeribitOption[] = [
+    // Heavy Put Wall at 85,000, Heavy Call Wall at 95,000, symmetric max OI anchoring Max Pain at 90,000
+    { instrumentName: 'BTC-28MAR26-80000-P', currency: 'BTC', expiryMs: expiry14d, expiryLabel: '28MAR26', strike: 80_000, type: 'P', openInterest: 200, markIv: 60, underlyingPrice: spotBtc },
+    { instrumentName: 'BTC-28MAR26-85000-P', currency: 'BTC', expiryMs: expiry14d, expiryLabel: '28MAR26', strike: 85_000, type: 'P', openInterest: 1800, markIv: 58, underlyingPrice: spotBtc },
+    { instrumentName: 'BTC-28MAR26-90000-P', currency: 'BTC', expiryMs: expiry14d, expiryLabel: '28MAR26', strike: 90_000, type: 'P', openInterest: 1000, markIv: 55, underlyingPrice: spotBtc },
+    { instrumentName: 'BTC-28MAR26-90000-C', currency: 'BTC', expiryMs: expiry14d, expiryLabel: '28MAR26', strike: 90_000, type: 'C', openInterest: 1000, markIv: 55, underlyingPrice: spotBtc },
+    { instrumentName: 'BTC-28MAR26-95000-C', currency: 'BTC', expiryMs: expiry14d, expiryLabel: '28MAR26', strike: 95_000, type: 'C', openInterest: 2200, markIv: 56, underlyingPrice: spotBtc },
+    { instrumentName: 'BTC-28MAR26-100000-C', currency: 'BTC', expiryMs: expiry14d, expiryLabel: '28MAR26', strike: 100_000, type: 'C', openInterest: 300, markIv: 62, underlyingPrice: spotBtc },
+  ];
+
+  const gexResult = computeOptionsGex(syntheticContracts, spotBtc, syntheticNow, {
+    currency: 'BTC',
+    scope: 'DIRECT',
+  });
+
+  const black76Ok =
+    Number.isFinite(sampleGamma) &&
+    sampleGamma > 0 &&
+    gexResult.available &&
+    gexResult.activeStrikesCount === 5 &&
+    gexResult.maxPain === 90_000 &&
+    gexResult.callWall === 95_000 &&
+    gexResult.putWall === 85_000;
+
+  checks.push({
+    name: 'black76GammaAndMaxPainCheck',
+    passed: black76Ok,
+    details: {
+      sampleGamma,
+      activeStrikesCount: gexResult.activeStrikesCount,
+      maxPain: gexResult.maxPain,
+      callWall: gexResult.callWall,
+      putWall: gexResult.putWall,
+      gammaFlip: gexResult.gammaFlip,
+      gammaRegime: gexResult.gammaRegime,
+    },
+  });
+
+  // 3. Live `/api/options?currency=BTC` Check
+  const fetchFn = customFetch ?? (typeof fetch !== 'undefined' ? fetch : null);
+  let liveOptionsOk = false;
+  let liveOptionsDetails: Record<string, unknown> = {
+    httpStatus: null,
+    activeStrikesCount: 0,
+    activeContractsCount: 0,
+  };
+
+  if (fetchFn && (typeof window !== 'undefined' || Boolean(customFetch))) {
+    try {
+      const res = await fetchFn('/api/options?currency=BTC', { cache: 'no-store' });
+      let strikesCount = 0;
+      let contractsCount = 0;
+      if (res.ok) {
+        const body = (await res.json()) as {
+          activeStrikesCount?: unknown;
+          activeContractsCount?: unknown;
+          contracts?: unknown[];
+        };
+        contractsCount =
+          typeof body.activeContractsCount === 'number'
+            ? body.activeContractsCount
+            : Array.isArray(body.contracts)
+              ? body.contracts.length
+              : 0;
+        strikesCount =
+          typeof body.activeStrikesCount === 'number'
+            ? body.activeStrikesCount
+            : contractsCount > 0
+              ? 1
+              : 0;
+      }
+      liveOptionsOk = res.ok && strikesCount > 0;
+      liveOptionsDetails = {
+        httpStatus: res.status,
+        activeStrikesCount: strikesCount,
+        activeContractsCount: contractsCount,
+      };
+    } catch (err: unknown) {
+      liveOptionsDetails = {
+        ...liveOptionsDetails,
+        error: err instanceof Error ? err.message : 'Options API fetch failed',
+      };
+    }
+  } else {
+    liveOptionsOk = true;
+    liveOptionsDetails = {
+      ...liveOptionsDetails,
+      skippedInNodeSandbox: true,
+    };
+  }
+
+  checks.push({
+    name: 'liveDeribitOptionsApiCheck',
+    passed: liveOptionsOk,
+    details: liveOptionsDetails,
+  });
+
+  const status: AuditStatus =
+    sweepDecayOk && black76Ok && liveOptionsOk
+      ? 'PASS'
+      : sweepDecayOk && black76Ok
+        ? 'WARN'
+        : 'FAIL';
+
+  return {
+    status,
+    sandboxMutatedLocalStorage: false,
+    checks,
+  };
+}
+
+/**
+ * Orchestrates all 8 non-destructive system diagnostic suites and returns a structured JSON report.
  */
 export async function runFullSystemAudit(
   ctx: SystemAuditRuntimeContext
@@ -2034,6 +2271,7 @@ export async function runFullSystemAudit(
   const suiteE = await runSuiteEMemoryAndAgentGuardrails();
   const suiteF = await runSuiteFAttributionEmCatalysts();
   const suiteG = await runSuiteGDurabilityAndPwa();
+  const suiteH = await runSuiteHDerivativesGravity();
 
   const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const statuses: AuditStatus[] = [
@@ -2044,6 +2282,7 @@ export async function runFullSystemAudit(
     suiteE.status,
     suiteF.status,
     suiteG.status,
+    suiteH.status,
   ];
   const overallStatus: AuditStatus = statuses.includes('FAIL')
     ? 'FAIL'
@@ -2064,6 +2303,7 @@ export async function runFullSystemAudit(
       suiteE_memoryAndAgent: suiteE,
       suiteF_attributionEmCatalysts: suiteF,
       suiteG_durabilityAndPwa: suiteG,
+      suiteH_derivativesGravity: suiteH,
     },
   };
 }

@@ -44,9 +44,25 @@ import {
   fetchExpectedMove,
   type ExpectedMoveResult,
 } from './quant/expectedMove';
+import {
+  computeDerivativesForecast,
+  formatGravityForTutorTool,
+  type DerivativesForecast,
+} from './quant/derivativesForecast';
 import { computeGannSquareOf9 } from './quant/gann';
 import { computeDualHurst } from './quant/hurst';
 import type { OrderBlockZone } from './quant/infernoCore';
+import {
+  appendForceOrderBuffer,
+  fetchLiqHeatmapData,
+  subscribeForceOrders,
+  type ForceOrderEvent,
+  type LiqHeatmapResult,
+} from './quant/liqHeatmap';
+import {
+  fetchOptionsGex,
+  type OptionsGexResult,
+} from './quant/optionsGex';
 import { detectOrderBlocks } from './quant/orderBlocks';
 import type {
   Candle,
@@ -284,6 +300,9 @@ export default function App() {
     () => FALLBACK_SENTIMENT_RESPONSE
   );
   const [rawExpectedMove, setRawExpectedMove] = useState<ExpectedMoveResult | null>(null);
+  const [liqHeatmap, setLiqHeatmap] = useState<LiqHeatmapResult | null>(null);
+  const [optionsGex, setOptionsGex] = useState<OptionsGexResult | null>(null);
+  const [forceOrders, setForceOrders] = useState<ForceOrderEvent[]>([]);
   const [catalysts, setCatalysts] = useState<CryptoCatalystItem[]>([]);
   const [catalystsLoading, setCatalystsLoading] = useState<boolean>(false);
 
@@ -759,6 +778,88 @@ export default function App() {
     };
   }, [infernoHydrated, infernoSymbol]);
 
+  // 4d. Keyless Binance Futures Liquidation Heatmap (60s per-symbol cache) + Live @forceOrder Stream
+  const liqCandlesRef = useRef(infernoCandles);
+  liqCandlesRef.current = infernoCandles;
+  const liqHasCandles = infernoCandles.length >= 2;
+
+  useEffect(() => {
+    if (!infernoHydrated || !liqHasCandles) {
+      setLiqHeatmap(null);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+
+    const refreshHeatmap = () => {
+      const candlesNow = liqCandlesRef.current;
+      if (candlesNow.length < 2) return;
+      const spotNow = candlesNow[candlesNow.length - 1].close;
+      fetchLiqHeatmapData(infernoSymbol, infernoInterval, candlesNow, spotNow, controller.signal)
+        .then((res) => {
+          if (active) setLiqHeatmap(res);
+        })
+        .catch(() => {
+          if (active && !controller.signal.aborted) {
+            setLiqHeatmap(null);
+          }
+        });
+    };
+
+    refreshHeatmap();
+    const timer = window.setInterval(refreshHeatmap, 60_000);
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [infernoHydrated, liqHasCandles, infernoSymbol, infernoInterval]);
+
+  // Live @forceOrder WebSocket subscription ONLY while INFERNO DESK is active (rolling max 25 buffer)
+  useEffect(() => {
+    setForceOrders([]);
+    if (activeLens !== 'inferno-desk') return;
+    const unsubscribe = subscribeForceOrders(infernoSymbol, (evt) => {
+      setForceOrders((prev) => appendForceOrderBuffer(prev, evt, 25));
+    });
+    return () => unsubscribe();
+  }, [activeLens, infernoSymbol]);
+
+  // 4e. Keyless Deribit Options Black-76 GEX & Max Pain (/api/options 5m SWR cache; BTC spillover for alts)
+  const gexSpotSeed = useMemo(() => {
+    if (infernoSymbol === 'BTCUSDT') return tier1.btc.price;
+    if (infernoSymbol === 'ETHUSDT') return tier1.eth.price;
+    return 0;
+  }, [infernoSymbol, tier1.btc.price, tier1.eth.price]);
+  const gexSpotRef = useRef(gexSpotSeed);
+  gexSpotRef.current = gexSpotSeed;
+
+  useEffect(() => {
+    if (!infernoHydrated) return;
+    const controller = new AbortController();
+    let active = true;
+
+    const refreshGex = () => {
+      fetchOptionsGex(infernoSymbol, gexSpotRef.current, controller.signal)
+        .then((res) => {
+          if (active) setOptionsGex(res);
+        })
+        .catch(() => {
+          if (active && !controller.signal.aborted) {
+            setOptionsGex(null);
+          }
+        });
+    };
+
+    refreshGex();
+    const timer = window.setInterval(refreshGex, 180_000);
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [infernoHydrated, infernoSymbol]);
+
   // Allow Escape key to dismiss floating anchor breakdown card
   useEffect(() => {
     if (!selectedAnchor || settingsOpen) return;
@@ -1024,6 +1125,28 @@ export default function App() {
     return applyExpectedMoveTargetCheck(rawExpectedMove, activeTarget);
   }, [rawExpectedMove, infernoCraneStrike]);
 
+  const derivativesForecast = useMemo<DerivativesForecast>(
+    () =>
+      computeDerivativesForecast({
+        symbol: infernoSymbol,
+        spotPrice: infernoCurrentPrice,
+        liqHeatmap,
+        optionsGex,
+        fundingRate: infernoActiveFundingRate,
+        expectedMove: infernoExpectedMove,
+        recentForceOrders: forceOrders,
+      }),
+    [
+      infernoSymbol,
+      infernoCurrentPrice,
+      liqHeatmap,
+      optionsGex,
+      infernoActiveFundingRate,
+      infernoExpectedMove,
+      forceOrders,
+    ]
+  );
+
   const currentTradeConditions = useMemo<TradeConditionSnapshot>(() => {
     const closestGannDist =
       infernoGann?.activeConfluences?.[0]?.distancePct ??
@@ -1222,6 +1345,33 @@ export default function App() {
               tp1EmMultiple: infernoExpectedMove.tp1EmMultiple,
             }
           : null,
+        derivativesGravity: derivativesForecast.available
+          ? {
+              upsidePullPct: derivativesForecast.upsidePullPct,
+              downsidePullPct: derivativesForecast.downsidePullPct,
+              confidencePct: derivativesForecast.confidencePct,
+              regimeLabel: derivativesForecast.regimeLabel,
+              oiRegime: derivativesForecast.oiRegime,
+              gammaRegime: derivativesForecast.gammaRegime,
+              gammaFlip: derivativesForecast.gammaFlip,
+              callWall: derivativesForecast.callWall,
+              putWall: derivativesForecast.putWall,
+              maxPain: derivativesForecast.maxPain,
+              gexScope: derivativesForecast.gexScope,
+              topUpperMagnet: derivativesForecast.topUpperMagnets[0]
+                ? {
+                    price: derivativesForecast.topUpperMagnets[0].price,
+                    estUsd: derivativesForecast.topUpperMagnets[0].estUsd,
+                  }
+                : null,
+              topLowerMagnet: derivativesForecast.topLowerMagnets[0]
+                ? {
+                    price: derivativesForecast.topLowerMagnets[0].price,
+                    estUsd: derivativesForecast.topLowerMagnets[0].estUsd,
+                  }
+                : null,
+            }
+          : null,
         catalysts,
       }),
     [
@@ -1250,6 +1400,7 @@ export default function App() {
       ledgerDisciplineAnalytics,
       lastBacktest,
       infernoExpectedMove,
+      derivativesForecast,
       catalysts,
     ]
   );
@@ -1272,6 +1423,10 @@ export default function App() {
   infernoDirectionRef.current = infernoDirection;
   const infernoOrderBookRef = useRef(infernoOrderBook);
   infernoOrderBookRef.current = infernoOrderBook;
+  const derivativesForecastRef = useRef(derivativesForecast);
+  derivativesForecastRef.current = derivativesForecast;
+  const infernoActiveFundingRateRef = useRef(infernoActiveFundingRate);
+  infernoActiveFundingRateRef.current = infernoActiveFundingRate;
   const macroBridgeRef = useRef<CraneAuditMacroBridge>({
     macroRegimeLabel: snapshot.regimeLabel,
     fedNetLiqDeltaPct: macro.fedNetLiqDeltaPct,
@@ -1463,6 +1618,31 @@ export default function App() {
           report.totalTrades > 0
             ? `Rendered ledger report (${groupBy} · ${metric}, ${report.totalTrades} fills): Top ${report.topEdge?.label ?? '—'} · Leak ${report.biggestLeak?.label ?? '—'}.`
             : `Rendered ledger report (${groupBy} · ${metric}): 0 closed paper trades yet.`
+        );
+        continue;
+      }
+
+      if (call.name === 'inspect_derivatives_gravity') {
+        const forecast = derivativesForecastRef.current;
+        const compact = formatGravityForTutorTool(forecast, infernoActiveFundingRateRef.current);
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: {
+            ok: forecast.available,
+            ...compact,
+          },
+        });
+        const topUp = forecast.topUpperMagnets[0]
+          ? `upper $${forecast.topUpperMagnets[0].price.toLocaleString()}`
+          : 'no upper magnet';
+        const topDn = forecast.topLowerMagnets[0]
+          ? `lower $${forecast.topLowerMagnets[0].price.toLocaleString()}`
+          : 'no lower magnet';
+        summaries.push(
+          forecast.available
+            ? `Inspected ${forecast.symbol} Derivatives Gravity: ${forecast.upsidePullPct}% upside / ${forecast.downsidePullPct}% downside (${forecast.regimeLabel}), ${topUp}, ${topDn}${forecast.gammaFlip ? `, Gamma Flip $${forecast.gammaFlip.toLocaleString()}` : ''}.`
+            : `Derivatives Gravity for ${forecast.symbol} is still hydrating.`
         );
         continue;
       }
@@ -2067,6 +2247,10 @@ export default function App() {
             journalState={journalState}
             openCampaigns={openCampaigns}
             expectedMove={infernoExpectedMove}
+            liqHeatmap={liqHeatmap}
+            optionsGex={optionsGex}
+            forceOrders={forceOrders}
+            derivativesForecast={derivativesForecast}
             catalysts={catalysts}
             catalystsLoading={catalystsLoading}
             onExecuteOrder={handleExecutePaperOrder}

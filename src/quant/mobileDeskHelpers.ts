@@ -13,6 +13,8 @@ export interface OverlayVisibilityFlags {
   volumeProfile: boolean;
   gannSq9: boolean;
   expectedMove: boolean;
+  liqMap?: boolean;
+  gexOptions?: boolean;
 }
 
 /**
@@ -50,7 +52,9 @@ export function countActiveChartOverlays(overlays: OverlayVisibilityFlags): numb
     (overlays.orderBlocks ? 1 : 0) +
     (overlays.volumeProfile ? 1 : 0) +
     (overlays.gannSq9 ? 1 : 0) +
-    (overlays.expectedMove ? 1 : 0)
+    (overlays.expectedMove ? 1 : 0) +
+    (overlays.liqMap ? 1 : 0) +
+    (overlays.gexOptions ? 1 : 0)
   );
 }
 

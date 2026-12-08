@@ -83,10 +83,11 @@ function makeTelemetry(): TutorTelemetryContext {
   };
 }
 
-test('shared tutorPromptSpec declares all 10 exact tools and preserves gemini-2.5-flash in storage', () => {
+test('shared tutorPromptSpec declares all 11 exact tools and preserves gemini-2.5-flash in storage', () => {
   const names = TUTOR_TOOL_DECLARATIONS.map((t) => t.name).sort();
   assert.deepEqual(names, [
     'clear_annotations',
+    'inspect_derivatives_gravity',
     'mark_order_blocks',
     'mark_support_resistance',
     'mark_trendline',

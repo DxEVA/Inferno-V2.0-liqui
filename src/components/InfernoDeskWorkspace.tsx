@@ -3,7 +3,10 @@ import { AlertTriangle, Braces, X } from 'lucide-react';
 import { useTickFlash } from '../hooks/useTickFlash';
 import type { BacktestRunResult } from '../quant/backtestEngine';
 import type { AiChartAnnotation } from '../quant/chartAnnotations';
+import type { DerivativesForecast } from '../quant/derivativesForecast';
 import type { ExpectedMoveResult } from '../quant/expectedMove';
+import type { ForceOrderEvent, LiqHeatmapResult } from '../quant/liqHeatmap';
+import type { OptionsGexResult } from '../quant/optionsGex';
 import type { CanvasSpotlightLayer } from '../quant/spotlight';
 import type {
   Candle,
@@ -106,6 +109,10 @@ interface InfernoDeskWorkspaceProps {
   onDeleteDeskRule?: (ruleId: string) => void;
   openCampaigns?: OpenCampaignSummary[];
   expectedMove?: ExpectedMoveResult | null;
+  liqHeatmap?: LiqHeatmapResult | null;
+  optionsGex?: OptionsGexResult | null;
+  forceOrders?: ForceOrderEvent[];
+  derivativesForecast?: DerivativesForecast | null;
   catalysts?: CryptoCatalystItem[];
   catalystsLoading?: boolean;
   spotlightLayer?: CanvasSpotlightLayer;
@@ -247,6 +254,10 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
   onDeleteDeskRule,
   openCampaigns = [],
   expectedMove = null,
+  liqHeatmap = null,
+  optionsGex = null,
+  forceOrders = [],
+  derivativesForecast = null,
   catalysts = [],
   catalystsLoading = false,
   spotlightLayer = 'NONE',
@@ -254,9 +265,17 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
   tutorSlot,
 }) => {
   const lastPriceFlash = useTickFlash(currentPrice);
-  const [overlays, setOverlays] = useState<InfernoOverlayVisibility>(() => ({
-    ...readWorkspacePreferences().overlays,
-  }));
+  const [overlays, setOverlays] = useState<InfernoOverlayVisibility>(() => {
+    const stored = readWorkspacePreferences().overlays;
+    return {
+      orderBlocks: stored.orderBlocks,
+      volumeProfile: stored.volumeProfile,
+      gannSq9: stored.gannSq9,
+      expectedMove: stored.expectedMove,
+      liqMap: stored.liqMap ?? false,
+      gexOptions: stored.gexOptions ?? false,
+    };
+  });
   const [volumeProfileScope, setVolumeProfileScope] = useState<VolumeProfileScope>('1000B');
 
   useEffect(() => {
@@ -270,7 +289,15 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
         event as CustomEvent<{ mode: WorkspaceRestoreMode; snapshot: WorkspaceBackupSnapshot }>
       ).detail;
       if (detail?.mode === 'replace' && detail.snapshot?.preferences?.overlays) {
-        setOverlays({ ...detail.snapshot.preferences.overlays });
+        const restored = detail.snapshot.preferences.overlays;
+        setOverlays({
+          orderBlocks: restored.orderBlocks,
+          volumeProfile: restored.volumeProfile,
+          gannSq9: restored.gannSq9,
+          expectedMove: restored.expectedMove,
+          liqMap: restored.liqMap ?? false,
+          gexOptions: restored.gexOptions ?? false,
+        });
       }
     };
     window.addEventListener(WORKSPACE_RESTORED_EVENT, onWorkspaceRestored);
@@ -665,6 +692,44 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
             >
               EM 1D/1W
             </button>
+
+            <button
+              type="button"
+              onClick={() => toggleOverlay('liqMap')}
+              aria-pressed={overlays.liqMap}
+              data-testid="toggle-liqMap"
+              title={
+                liqHeatmap?.available
+                  ? `Modeled resting liquidation heatmap (${liqHeatmap.oiPeriod} OI · ${liqHeatmap.oiRegime.replace('_', ' ')})`
+                  : 'Toggle CoinGlass-style Liquidation Heatmap overlay (USDT-M Futures)'
+              }
+              className={`min-h-[32px] cursor-pointer whitespace-nowrap border px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors lg:min-h-0 lg:px-1.5 ${
+                overlays.liqMap
+                  ? 'border-[var(--accent-macro)]/50 bg-[var(--bg-app)] text-[var(--accent-macro)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              LIQ MAP
+            </button>
+
+            <button
+              type="button"
+              onClick={() => toggleOverlay('gexOptions')}
+              aria-pressed={overlays.gexOptions}
+              data-testid="toggle-gexOptions"
+              title={
+                optionsGex?.available
+                  ? `Deribit Black-76 Options GEX (${optionsGex.currency} · ${optionsGex.gammaRegime === 'POSITIVE_PIN' ? '+GEX Pin' : '-GEX Accel'})`
+                  : 'Toggle Deribit Black-76 Options GEX & Max Pain structural levels'
+              }
+              className={`min-h-[32px] cursor-pointer whitespace-nowrap border px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition-colors lg:min-h-0 lg:px-1.5 ${
+                overlays.gexOptions
+                  ? 'border-[var(--accent-macro)]/50 bg-[var(--bg-app)] text-[var(--accent-macro)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              GEX / OPTIONS
+            </button>
           </div>
         </div>
 
@@ -932,6 +997,9 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
             openLots={symbolOpenLots}
             openCampaigns={openCampaigns}
             expectedMove={expectedMove}
+            liqHeatmap={liqHeatmap}
+            optionsGex={optionsGex}
+            forceOrders={forceOrders}
             g5Preview={g5Preview}
             g5PreviewHovered={g5PreviewHovered}
             backtestTrades={plottedBacktestTrades}
@@ -980,6 +1048,7 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
               onDeleteDeskRule={onDeleteDeskRule}
               openCampaigns={openCampaigns}
               expectedMove={expectedMove}
+              derivativesForecast={derivativesForecast}
               catalysts={catalysts}
               catalystsLoading={catalystsLoading}
             />

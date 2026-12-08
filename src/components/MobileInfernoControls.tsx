@@ -464,6 +464,20 @@ export const MobileInfernoControls: React.FC<MobileInfernoControlsProps> = ({
                   onToggle={() => onToggleOverlay('expectedMove')}
                   testId="mobile-overlay-expectedMove"
                 />
+                <OverlayToggleSwitchRow
+                  label="Liq Map"
+                  description="Modeled resting liquidation heatmap"
+                  checked={overlays.liqMap}
+                  onToggle={() => onToggleOverlay('liqMap')}
+                  testId="mobile-overlay-liqMap"
+                />
+                <OverlayToggleSwitchRow
+                  label="GEX / Options"
+                  description="Call/Put Wall, Gamma Flip & Max Pain"
+                  checked={overlays.gexOptions}
+                  onToggle={() => onToggleOverlay('gexOptions')}
+                  testId="mobile-overlay-gexOptions"
+                />
               </div>
 
               <div

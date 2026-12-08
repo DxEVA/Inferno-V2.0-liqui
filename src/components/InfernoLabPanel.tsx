@@ -8,6 +8,7 @@ import {
   type BacktestStrategyId,
   type RebalancePlan,
 } from '../quant/backtestEngine';
+import type { DerivativesForecast } from '../quant/derivativesForecast';
 import type { Candle, DualHurstResult, InfernoInterval, InfernoSymbol } from '../quant/types';
 import { formatCryptoPrice } from '../services/cryptoUniverse';
 
@@ -33,6 +34,7 @@ interface InfernoLabPanelProps {
   onTogglePlotTrades: () => void;
   pinnedRebalance: RebalanceCanvasLevels | null;
   onTogglePinRebalance: (levels: RebalanceCanvasLevels | null) => void;
+  derivativesForecast?: DerivativesForecast | null;
 }
 
 type LabSubView = 'BACKTEST' | 'REBALANCE';
@@ -63,6 +65,7 @@ export const InfernoLabPanel: React.FC<InfernoLabPanelProps> = ({
   onTogglePlotTrades,
   pinnedRebalance,
   onTogglePinRebalance,
+  derivativesForecast = null,
 }) => {
   const [subView, setSubView] = useState<LabSubView>('BACKTEST');
 
@@ -190,11 +193,204 @@ export const InfernoLabPanel: React.FC<InfernoLabPanelProps> = ({
     }
   };
 
+  const fmtGravityPrice = (v: number | null): string => {
+    if (v === null || !Number.isFinite(v) || v <= 0) return '--';
+    return formatCryptoPrice(v);
+  };
+
+  const fmtGravityUsd = (usd: number): string => {
+    if (!Number.isFinite(usd) || usd <= 0) return '$0';
+    if (usd >= 1e9) return `$${(usd / 1e9).toFixed(2)}B`;
+    if (usd >= 1e6) return `$${(usd / 1e6).toFixed(1)}M`;
+    if (usd >= 1e3) return `$${Math.round(usd / 1e3)}K`;
+    return `$${Math.round(usd)}`;
+  };
+
   return (
     <div
       data-testid="inferno-lab-panel"
       className="flex flex-1 flex-col gap-2.5 overflow-y-auto p-3"
     >
+      {/* Top Section: Compact Editorial GRAVITY FORECAST Card */}
+      <section
+        aria-label="Derivatives Gravity Forecast"
+        data-testid="gravity-forecast-card"
+        className="border border-[var(--border-hairline)] bg-[var(--bg-app)] p-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="font-mono text-[9.5px] font-semibold tracking-[0.08em] text-[var(--text-primary)]">
+              GRAVITY FORECAST
+            </span>
+            {derivativesForecast?.gexScope === 'BTC_MACRO_SPILLOVER' && (
+              <span className="border border-[var(--accent-macro)]/40 px-1 py-[1px] font-mono text-[8px] tracking-[0.04em] text-[var(--accent-macro)]">
+                BTC GEX
+              </span>
+            )}
+          </div>
+          <span
+            data-testid="gravity-confidence"
+            className="num-tabular shrink-0 font-mono text-[9px] text-[var(--text-muted)]"
+          >
+            {derivativesForecast?.available
+              ? `${derivativesForecast.confidencePct}% CONF`
+              : 'HYDRATING'}
+          </span>
+        </div>
+
+        {derivativesForecast && derivativesForecast.available ? (
+          <>
+            <div className="mt-1 font-mono text-[9px] tracking-[0.04em] text-[var(--accent-macro)]">
+              {derivativesForecast.regimeLabel}
+            </div>
+
+            {/* Split Tug-of-War Bar: UPSIDE MAGNET vs DOWNSIDE MAGNET */}
+            <div className="mt-2">
+              <div className="num-tabular flex items-center justify-between font-mono text-[9px] font-medium">
+                <span className="text-[var(--accent-inflow)]" data-testid="gravity-upside-pct">
+                  UPSIDE MAGNET {derivativesForecast.upsidePullPct}%
+                </span>
+                <span className="text-[var(--accent-outflow)]" data-testid="gravity-downside-pct">
+                  DOWNSIDE {derivativesForecast.downsidePullPct}%
+                </span>
+              </div>
+              <div className="mt-1 flex h-[6px] w-full overflow-hidden border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+                <div
+                  className="h-full bg-[var(--accent-inflow)] transition-[width] duration-300"
+                  style={{ width: `${derivativesForecast.upsidePullPct}%` }}
+                />
+                <div
+                  className="h-full bg-[var(--accent-outflow)] transition-[width] duration-300"
+                  style={{ width: `${derivativesForecast.downsidePullPct}%` }}
+                />
+              </div>
+            </div>
+
+            {/* 4 Compact Structural Metric Tiles */}
+            <div className="mt-2 grid grid-cols-2 gap-1.5 font-mono">
+              <div className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5">
+                <div className="text-[8px] tracking-[0.06em] text-[var(--text-muted)]">
+                  GAMMA REGIME
+                </div>
+                <div
+                  className={`mt-0.5 text-[10px] font-semibold ${
+                    derivativesForecast.gammaRegime === 'NEGATIVE_ACCEL'
+                      ? 'text-[var(--accent-outflow)]'
+                      : derivativesForecast.gammaRegime === 'POSITIVE_PIN'
+                        ? 'text-[var(--accent-inflow)]'
+                        : 'text-[var(--text-muted)]'
+                  }`}
+                >
+                  {derivativesForecast.gammaRegime === 'NEGATIVE_ACCEL'
+                    ? '-GEX ACCEL'
+                    : derivativesForecast.gammaRegime === 'POSITIVE_PIN'
+                      ? '+GEX PIN'
+                      : '--'}
+                </div>
+              </div>
+
+              <div className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5">
+                <div className="text-[8px] tracking-[0.06em] text-[var(--text-muted)]">
+                  GAMMA FLIP
+                </div>
+                <div className="num-tabular mt-0.5 text-[10px] font-semibold text-[var(--text-primary)]">
+                  {fmtGravityPrice(derivativesForecast.gammaFlip)}
+                </div>
+              </div>
+
+              <div className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5">
+                <div className="text-[8px] tracking-[0.06em] text-[var(--text-muted)]">
+                  MAX PAIN
+                  {derivativesForecast.daysToExpiry !== null
+                    ? ` (${derivativesForecast.daysToExpiry}d)`
+                    : ''}
+                </div>
+                <div className="num-tabular mt-0.5 text-[10px] font-semibold text-[var(--text-primary)]">
+                  {fmtGravityPrice(derivativesForecast.maxPain)}
+                </div>
+              </div>
+
+              <div className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5">
+                <div className="text-[8px] tracking-[0.06em] text-[var(--text-muted)]">
+                  OI QUADRANT
+                </div>
+                <div className="mt-0.5 truncate text-[10px] font-semibold text-[var(--text-primary)]">
+                  {derivativesForecast.oiRegime.replace(/_/g, ' ')}
+                </div>
+              </div>
+            </div>
+
+            {/* Top 2 Upper & Lower Liquidation Magnets */}
+            <div className="mt-2 grid grid-cols-2 gap-1.5 font-mono text-[9px]">
+              <div className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5">
+                <div className="text-[8px] tracking-[0.06em] text-[var(--accent-inflow)]">
+                  UPPER MAGNETS (SHORT LIQ)
+                </div>
+                {derivativesForecast.topUpperMagnets.length > 0 ? (
+                  <div className="mt-1 space-y-0.5">
+                    {derivativesForecast.topUpperMagnets.slice(0, 2).map((m, idx) => (
+                      <div
+                        key={`up-${idx}-${m.price}`}
+                        className="num-tabular flex items-center justify-between gap-1 text-[var(--text-primary)]"
+                      >
+                        <span>{fmtGravityPrice(m.price)}</span>
+                        <span className="text-[var(--text-muted)]">
+                          {fmtGravityUsd(m.estUsd)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="mt-1 text-[var(--text-muted)]">No futures pockets</div>
+                )}
+              </div>
+
+              <div className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5">
+                <div className="text-[8px] tracking-[0.06em] text-[var(--accent-outflow)]">
+                  LOWER MAGNETS (LONG LIQ)
+                </div>
+                {derivativesForecast.topLowerMagnets.length > 0 ? (
+                  <div className="mt-1 space-y-0.5">
+                    {derivativesForecast.topLowerMagnets.slice(0, 2).map((m, idx) => (
+                      <div
+                        key={`dn-${idx}-${m.price}`}
+                        className="num-tabular flex items-center justify-between gap-1 text-[var(--text-primary)]"
+                      >
+                        <span>{fmtGravityPrice(m.price)}</span>
+                        <span className="text-[var(--text-muted)]">
+                          {fmtGravityUsd(m.estUsd)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="mt-1 text-[var(--text-muted)]">No futures pockets</div>
+                )}
+              </div>
+            </div>
+
+            {/* Primary Scenario + Invalidation */}
+            <div className="mt-2 border-t border-[var(--border-hairline)] pt-1.5 text-[10px] leading-snug text-[var(--text-secondary)]">
+              <p>{derivativesForecast.primaryScenario}</p>
+              <div className="mt-1 flex items-center justify-between font-mono text-[9px]">
+                <span className="text-[var(--text-muted)]">INVALIDATION</span>
+                <span className="num-tabular font-semibold text-[var(--accent-outflow)]">
+                  {derivativesForecast.invalidationLabel}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-1.5 font-mono text-[8px] leading-tight text-[var(--text-muted)]">
+              {derivativesForecast.footnote}
+            </div>
+          </>
+        ) : (
+          <div className="mt-1.5 font-mono text-[9.5px] text-[var(--text-muted)]">
+            Synchronizing Binance Futures OI &amp; Deribit options chain...
+          </div>
+        )}
+      </section>
+
       {/* 2-Pill Sub-Switch: [ BACKTEST ] | [ REBALANCE ] */}
       <div className="grid grid-cols-2 border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5 font-mono text-[10px] tracking-[0.07em]">
         <button

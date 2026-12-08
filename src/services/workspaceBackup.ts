@@ -36,6 +36,8 @@ export interface WorkspaceOverlayPrefs {
   volumeProfile: boolean;
   gannSq9: boolean;
   expectedMove: boolean;
+  liqMap?: boolean;
+  gexOptions?: boolean;
 }
 
 export interface WorkspaceUiPreferences {
@@ -90,6 +92,8 @@ export const DEFAULT_WORKSPACE_PREFERENCES: WorkspaceUiPreferences = {
     volumeProfile: true,
     gannSq9: true,
     expectedMove: false,
+    liqMap: false,
+    gexOptions: false,
   },
 };
 
@@ -230,6 +234,14 @@ export function readWorkspacePreferences(storage?: StorageLike | null): Workspac
           typeof rawOverlays.expectedMove === 'boolean'
             ? rawOverlays.expectedMove
             : DEFAULT_WORKSPACE_PREFERENCES.overlays.expectedMove,
+        liqMap:
+          typeof rawOverlays.liqMap === 'boolean'
+            ? rawOverlays.liqMap
+            : false,
+        gexOptions:
+          typeof rawOverlays.gexOptions === 'boolean'
+            ? rawOverlays.gexOptions
+            : false,
       },
     };
   } catch {
@@ -266,6 +278,8 @@ export function saveWorkspacePreferences(
       volumeProfile: prefs.overlays?.volumeProfile ?? current.overlays.volumeProfile,
       gannSq9: prefs.overlays?.gannSq9 ?? current.overlays.gannSq9,
       expectedMove: prefs.overlays?.expectedMove ?? current.overlays.expectedMove,
+      liqMap: prefs.overlays?.liqMap ?? current.overlays.liqMap ?? false,
+      gexOptions: prefs.overlays?.gexOptions ?? current.overlays.gexOptions ?? false,
     },
   };
   if (store) {
@@ -745,6 +759,14 @@ export function parseAndValidateBackup(rawInput: string | unknown): BackupValida
         typeof rawOverlays.expectedMove === 'boolean'
           ? rawOverlays.expectedMove
           : DEFAULT_WORKSPACE_PREFERENCES.overlays.expectedMove,
+      liqMap:
+        typeof rawOverlays.liqMap === 'boolean'
+          ? rawOverlays.liqMap
+          : false,
+      gexOptions:
+        typeof rawOverlays.gexOptions === 'boolean'
+          ? rawOverlays.gexOptions
+          : false,
     },
   };
 

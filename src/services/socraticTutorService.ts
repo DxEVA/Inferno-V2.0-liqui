@@ -155,6 +155,21 @@ export interface TutorTelemetryContext {
     tp1Outside1dEm: boolean;
     tp1EmMultiple?: number | null;
   } | null;
+  derivativesGravity?: {
+    upsidePullPct: number;
+    downsidePullPct: number;
+    confidencePct: number;
+    regimeLabel: string;
+    oiRegime: string;
+    gammaRegime: string | null;
+    gammaFlip: number | null;
+    callWall: number | null;
+    putWall: number | null;
+    maxPain: number | null;
+    gexScope: string;
+    topUpperMagnet: { price: number; estUsd: number } | null;
+    topLowerMagnet: { price: number; estUsd: number } | null;
+  } | null;
   catalysts?: Array<Pick<CryptoCatalystItem, 'title' | 'source' | 'ageLabel' | 'relevance'>>;
 }
 
@@ -858,6 +873,29 @@ export function generateOfflineLedgerReportSocraticReply(
       : '';
 
   return `Across ${report.totalTrades} closed FIFO trades (${report.totalNetR >= 0 ? '+' : ''}${report.totalNetR.toFixed(2)}R total), ${edgeTxt}${leakTxt}. With ${ctx.symbol} currently printing Hurst ${hurstStr}, why keep allocating risk to your weakest bucket instead of starving it to zero?`;
+}
+
+/**
+ * Deterministic offline intent parser for Derivatives Gravity / Liq Heatmap / Options GEX queries.
+ */
+export function parseOfflineGravityCommand(prompt: string): TutorToolCallItem | null {
+  const lower = prompt.toLowerCase();
+  const isGravityIntent =
+    lower.includes('gravity') ||
+    lower.includes('liq map') ||
+    lower.includes('liquidation heatmap') ||
+    lower.includes('liquidation magnet') ||
+    lower.includes('gamma flip') ||
+    lower.includes('max pain') ||
+    lower.includes('call wall') ||
+    lower.includes('put wall') ||
+    /\bgex\b/.test(lower);
+
+  if (!isGravityIntent) return null;
+  return {
+    name: 'inspect_derivatives_gravity',
+    args: {},
+  };
 }
 
 export interface TutorToolCallItem {

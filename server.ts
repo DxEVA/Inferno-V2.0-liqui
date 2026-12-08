@@ -26,6 +26,11 @@ import {
   scoreAndFilterCatalysts,
   type RawRssCatalystItem,
 } from './src/services/newsFeed';
+import {
+  parseDeribitInstrumentName,
+  type DeribitCurrency,
+  type ParsedDeribitOption,
+} from './src/quant/optionsGex';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -793,6 +798,162 @@ async function startServer() {
       res.status(status).json({
         error: `Gemini API error (${requestedModel}): ${message}`,
         code,
+      });
+    }
+  });
+
+  // Keyless Deribit public options chain proxy with strict BTC/ETH allowlist & 5-minute SWR cache
+  const OPTIONS_CACHE_TTL_MS = 5 * 60 * 1000;
+  interface CachedOptionsPayload {
+    currency: DeribitCurrency;
+    fetchedAt: number;
+    activeContractsCount: number;
+    activeStrikesCount: number;
+    contracts: ParsedDeribitOption[];
+  }
+  const optionsCache = new Map<DeribitCurrency, CachedOptionsPayload>();
+  const optionsInFlight = new Map<DeribitCurrency, Promise<CachedOptionsPayload>>();
+
+  async function refreshDeribitOptions(currency: DeribitCurrency): Promise<CachedOptionsPayload> {
+    const existing = optionsInFlight.get(currency);
+    if (existing) return existing;
+
+    const task = (async (): Promise<CachedOptionsPayload> => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const upstreamUrl = `https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=${currency}&kind=option`;
+        const upstreamRes = await fetch(upstreamUrl, {
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (!upstreamRes.ok) {
+          throw new Error(`Deribit HTTP ${upstreamRes.status}`);
+        }
+        const json = (await upstreamRes.json()) as {
+          result?: Array<{
+            instrument_name?: unknown;
+            open_interest?: unknown;
+            mark_iv?: unknown;
+            underlying_price?: unknown;
+          }>;
+        };
+
+        const rawList = Array.isArray(json?.result) ? json.result : [];
+        const nowMs = Date.now();
+        const contracts: ParsedDeribitOption[] = [];
+        const strikesSet = new Set<number>();
+
+        for (const item of rawList) {
+          if (typeof item?.instrument_name !== 'string') continue;
+          const openInterest = Number(item.open_interest);
+          if (!Number.isFinite(openInterest) || openInterest <= 0) continue;
+
+          const parsedName = parseDeribitInstrumentName(item.instrument_name);
+          if (!parsedName || parsedName.currency !== currency) continue;
+          if (parsedName.expiryMs <= nowMs) continue;
+
+          const markIv = Number(item.mark_iv);
+          const underlyingPrice = Number(item.underlying_price);
+          if (!Number.isFinite(markIv) || markIv <= 1) continue;
+
+          strikesSet.add(parsedName.strike);
+          contracts.push({
+            instrumentName: item.instrument_name,
+            currency,
+            expiryMs: parsedName.expiryMs,
+            expiryLabel: parsedName.expiryLabel,
+            strike: parsedName.strike,
+            type: parsedName.type,
+            openInterest,
+            markIv,
+            underlyingPrice: Number.isFinite(underlyingPrice) && underlyingPrice > 0 ? underlyingPrice : 0,
+          });
+        }
+
+        const payload: CachedOptionsPayload = {
+          currency,
+          fetchedAt: nowMs,
+          activeContractsCount: contracts.length,
+          activeStrikesCount: strikesSet.size,
+          contracts,
+        };
+        optionsCache.set(currency, payload);
+        return payload;
+      } finally {
+        clearTimeout(timeout);
+        optionsInFlight.delete(currency);
+      }
+    })();
+
+    optionsInFlight.set(currency, task);
+    return task;
+  }
+
+  app.get('/api/options', async (req, res) => {
+    const rawCurrency =
+      typeof req.query.currency === 'string' ? req.query.currency.trim().toUpperCase() : 'BTC';
+    if (rawCurrency !== 'BTC' && rawCurrency !== 'ETH') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(400).json({
+        ok: false,
+        error: 'Unsupported currency. Only BTC and ETH options are supported.',
+      });
+      return;
+    }
+
+    const currency: DeribitCurrency = rawCurrency;
+    const now = Date.now();
+    const cached = optionsCache.get(currency);
+
+    if (cached && now - cached.fetchedAt < OPTIONS_CACHE_TTL_MS) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=60');
+      res.status(200).json({
+        ok: true,
+        ...cached,
+        cached: true,
+        stale: false,
+      });
+      return;
+    }
+
+    // Stale-while-revalidate: serve stale cache immediately and refresh in background
+    if (cached) {
+      void refreshDeribitOptions(currency).catch(() => {});
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=30');
+      res.status(200).json({
+        ok: true,
+        ...cached,
+        cached: true,
+        stale: true,
+      });
+      return;
+    }
+
+    try {
+      const fresh = await refreshDeribitOptions(currency);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=60');
+      res.status(200).json({
+        ok: true,
+        ...fresh,
+        cached: false,
+        stale: false,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Deribit options fetch failed';
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(502).json({
+        ok: false,
+        currency,
+        error: `Deribit public options unavailable: ${message}`,
+        activeContractsCount: 0,
+        activeStrikesCount: 0,
+        contracts: [],
       });
     }
   });

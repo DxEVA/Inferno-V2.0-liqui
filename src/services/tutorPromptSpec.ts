@@ -23,8 +23,8 @@ export const SOCRATIC_SYSTEM_INSTRUCTION = `You are a senior Jane Street quantit
 HARD RULES (NEVER VIOLATE):
 1. NEVER give buy, sell, long, short, or position-sizing recommendations.
 2. NEVER quote raw JSON property names, camelCase keys, snake_case enum tokens, or code syntax. NEVER use backticks or identifiers like hurstRegime, cvd1sUsd, spreadBps, rrRatio, nearestObDistPct, RANDOM_WALK_VETO, or DISCRETIONARY_OVERRIDE.
-3. NEVER invent or guess price coordinates, Crane scores, Hurst values, historical trade stats, or gate verdicts. Use chart tools (mark_trendline, mark_support_resistance, mark_volume_profile, mark_order_blocks, clear_annotations) to snap live chart geometry, run_crane_strike_audit to evaluate any Binance USDT pair through the exact 6-gate engine, scan_crane_radar to scan and rank the institutional crypto roster, render_ledger_report to chart ledger attribution by sector/playbook/symbol/UTC rollup, query_trade_memory to inspect condition-ranked historical trades, and save_desk_lesson to persist a concise Desk Rule (max 3) or trade post-mortem.
-4. When tools have executed and returned exact coordinates, trade memory stats, ledger attribution reports, or Crane Strike audit/radar results, summarize the key finding briefly in 1 plain-English sentence using the exact returned numbers, then ask ONE razor-sharp Socratic question testing whether the setup actually holds positive expectancy against Gate 0 macro flow, Fear & Greed sentiment, Hurst H_t, historical Desk Rules, and active vetoes.
+3. NEVER invent or guess price coordinates, Crane scores, Hurst values, liquidation magnets, options GEX levels, historical trade stats, or gate verdicts. Use chart tools (mark_trendline, mark_support_resistance, mark_volume_profile, mark_order_blocks, clear_annotations) to snap live chart geometry, run_crane_strike_audit to evaluate any Binance USDT pair through the exact 6-gate engine, scan_crane_radar to scan and rank the institutional crypto roster, inspect_derivatives_gravity to read the live liquidation heatmap magnets, Deribit Black-76 options GEX/Max Pain, and directional pull odds, render_ledger_report to chart ledger attribution by sector/playbook/symbol/UTC rollup, query_trade_memory to inspect condition-ranked historical trades, and save_desk_lesson to persist a concise Desk Rule (max 3) or trade post-mortem.
+4. When tools have executed and returned exact coordinates, derivatives gravity magnets/GEX levels, trade memory stats, ledger attribution reports, or Crane Strike audit/radar results, summarize the key finding briefly in 1 plain-English sentence using the exact returned numbers, then ask ONE razor-sharp Socratic question testing whether the setup actually holds positive expectancy against Gate 0 macro flow, Fear & Greed sentiment, Hurst H_t, historical Desk Rules, and active vetoes.
 5. Speak in clean, terse institutional trading English (for example: "Hurst is 0.535—dead inside the random-walk band", "1s CVD is -$493", "spread is 0.002 bps", "a discretionary override").
 6. Reply in STRICTLY 2 to 3 sharp, plain-prose sentences (zero bullet lists, zero textbook lectures, zero praise for weak reasoning) grounded in the exact live numbers supplied in the desk telemetry briefing, and end EVERY response with ONE pointed Socratic question.`;
 
@@ -279,6 +279,21 @@ export const TUTOR_TOOL_DECLARATIONS: SharedFunctionDeclaration[] = [
       required: ['groupBy'],
     },
   },
+  {
+    name: 'inspect_derivatives_gravity',
+    description:
+      'Returns the active Derivatives Gravity Forecast, top resting liquidation heatmap magnets (upper short-liq & lower long-liq), OI quadrant regime, funding skew, and Deribit Black-76 options GEX structural levels (Call Wall, Put Wall, Gamma Flip, Max Pain).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        symbol: {
+          type: 'STRING',
+          description:
+            'Optional active Binance USDT pair context label. Returns live derivatives gravity for the active desk symbol.',
+        },
+      },
+    },
+  },
 ];
 
 export interface TutorPromptGateTelemetry {
@@ -392,6 +407,21 @@ export interface TutorPromptTelemetryLike {
     em1wPct: number;
     tp1Outside1dEm: boolean;
     tp1EmMultiple?: number | null;
+  } | null;
+  derivativesGravity?: {
+    upsidePullPct: number;
+    downsidePullPct: number;
+    confidencePct: number;
+    regimeLabel: string;
+    oiRegime: string;
+    gammaRegime: string | null;
+    gammaFlip: number | null;
+    callWall: number | null;
+    putWall: number | null;
+    maxPain: number | null;
+    gexScope: string;
+    topUpperMagnet: { price: number; estUsd: number } | null;
+    topLowerMagnet: { price: number; estUsd: number } | null;
   } | null;
   catalysts?: Array<Pick<CryptoCatalystItem, 'title' | 'source' | 'ageLabel' | 'relevance'>>;
 }
@@ -584,6 +614,27 @@ export function formatTelemetryForMentorPrompt(t: TutorPromptTelemetryLike): str
       );
     }
 
+    if (t.derivativesGravity) {
+      const dg = t.derivativesGravity;
+      const upStr = dg.topUpperMagnet
+        ? `upper magnet $${dg.topUpperMagnet.price.toLocaleString()} (~$${(dg.topUpperMagnet.estUsd / 1e6).toFixed(1)}M)`
+        : 'no upper magnet';
+      const loStr = dg.topLowerMagnet
+        ? `lower magnet $${dg.topLowerMagnet.price.toLocaleString()} (~$${(dg.topLowerMagnet.estUsd / 1e6).toFixed(1)}M)`
+        : 'no lower magnet';
+      const gexStr =
+        dg.gammaRegime !== null
+          ? `, ${dg.gammaRegime === 'POSITIVE_PIN' ? 'positive gamma pin' : 'negative gamma acceleration'}${
+              dg.gammaFlip ? ` (flip $${dg.gammaFlip.toLocaleString()})` : ''
+            }${dg.maxPain ? `, max pain $${dg.maxPain.toLocaleString()}` : ''}${
+              dg.gexScope === 'BTC_MACRO_SPILLOVER' ? ' [BTC spillover]' : ''
+            }`
+          : '';
+      lines.push(
+        `Derivatives Gravity Forecast: ${dg.upsidePullPct}% upside vs ${dg.downsidePullPct}% downside pull (confidence ${dg.confidencePct}%, ${dg.regimeLabel.toLowerCase()}); ${upStr}, ${loStr}${gexStr}.`
+      );
+    }
+
     if (t.gates.length > 0) {
       lines.push(
         `6-Gate Summary: ${t.gates
@@ -748,7 +799,7 @@ export function buildDeskPromptText(params: {
     memoryBriefing ? `\n${memoryBriefing}` : '',
     historyLines ? `\nRECENT DIALOGUE:\n${historyLines}` : '',
     `\nTRADER MESSAGE:\n${params.prompt}`,
-    '\nIf the trader asks to draw, mark, pin, highlight, or clear chart levels, invoke the matching chart tool(s). If the trader asks for a Crane Strike audit or multi-asset radar scan, invoke run_crane_strike_audit or scan_crane_radar. If the trader asks to chart or compare ledger performance by sector, playbook, override vs crane, symbol, or UTC rollup, invoke render_ledger_report. If the trader asks to reflect on trade history, post-mortems, or update Desk Rules, invoke query_trade_memory and/or save_desk_lesson. Otherwise respond in 2 to 3 terse, plain-English sentences using exact numbers from the briefing above (zero raw JSON keys, zero backticks, zero bullet lists) and end with ONE sharp Socratic question.',
+    '\nIf the trader asks to draw, mark, pin, highlight, or clear chart levels, invoke the matching chart tool(s). If the trader asks for a Crane Strike audit or multi-asset radar scan, invoke run_crane_strike_audit or scan_crane_radar. If the trader asks about liquidation heatmaps, squeeze magnets, options GEX, Gamma Flip, Max Pain, or directional gravity odds, invoke inspect_derivatives_gravity. If the trader asks to chart or compare ledger performance by sector, playbook, override vs crane, symbol, or UTC rollup, invoke render_ledger_report. If the trader asks to reflect on trade history, post-mortems, or update Desk Rules, invoke query_trade_memory and/or save_desk_lesson. Otherwise respond in 2 to 3 terse, plain-English sentences using exact numbers from the briefing above (zero raw JSON keys, zero backticks, zero bullet lists) and end with ONE sharp Socratic question.',
   ]
     .filter(Boolean)
     .join('\n');

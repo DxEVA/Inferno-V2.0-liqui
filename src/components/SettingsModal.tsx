@@ -1320,6 +1320,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       G:PWA/SYNC {auditReport.suites.suiteG_durabilityAndPwa.status}
                     </span>
+                    <span
+                      data-testid="settings-audit-suite-h"
+                      className={`border px-1.5 py-0.5 ${auditBadgeClass(auditReport.suites.suiteH_derivativesGravity.status)}`}
+                    >
+                      H:DERIV {auditReport.suites.suiteH_derivativesGravity.status}
+                    </span>
                     <span className="text-[var(--text-muted)]">{auditReport.durationMs}ms</span>
                   </div>
 

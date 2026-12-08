@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, Download, ExternalLink, Lock, X } from 'lucide-react';
 import type { BacktestRunResult } from '../quant/backtestEngine';
+import type { DerivativesForecast } from '../quant/derivativesForecast';
 import {
   computeTargetEmMultiple,
   type ExpectedMoveResult,
@@ -81,6 +82,7 @@ interface InfernoExecutionSidebarProps {
   onDeleteDeskRule?: (ruleId: string) => void;
   openCampaigns?: OpenCampaignSummary[];
   expectedMove?: ExpectedMoveResult | null;
+  derivativesForecast?: DerivativesForecast | null;
   catalysts?: CryptoCatalystItem[];
   catalystsLoading?: boolean;
 }
@@ -154,6 +156,7 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
   onDeleteDeskRule,
   openCampaigns = [],
   expectedMove = null,
+  derivativesForecast = null,
   catalysts = [],
   catalystsLoading = false,
 }) => {
@@ -1847,6 +1850,7 @@ export const InfernoExecutionSidebar: React.FC<InfernoExecutionSidebarProps> = (
           onTogglePlotTrades={onTogglePlotTrades}
           pinnedRebalance={pinnedRebalance}
           onTogglePinRebalance={onTogglePinRebalance}
+          derivativesForecast={derivativesForecast}
         />
       )}
     </aside>

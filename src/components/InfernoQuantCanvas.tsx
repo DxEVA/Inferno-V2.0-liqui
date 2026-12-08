@@ -30,6 +30,8 @@ import type {
 } from '../quant/types';
 import type { BacktestTrade } from '../quant/backtestEngine';
 import type { ExpectedMoveResult } from '../quant/expectedMove';
+import type { ForceOrderEvent, LiqHeatmapResult } from '../quant/liqHeatmap';
+import type { OptionsGexResult } from '../quant/optionsGex';
 import { computeVolumeProfile } from '../quant/volumeProfile';
 import {
   computeLotUnrealizedPnl,
@@ -52,6 +54,8 @@ export interface InfernoOverlayVisibility {
   volumeProfile: boolean;
   gannSq9: boolean;
   expectedMove: boolean;
+  liqMap: boolean;
+  gexOptions: boolean;
 }
 
 export interface Gate5CanvasPreview {
@@ -81,6 +85,9 @@ interface InfernoQuantCanvasProps {
   openLots?: PaperLot[];
   openCampaigns?: OpenCampaignSummary[];
   expectedMove?: ExpectedMoveResult | null;
+  liqHeatmap?: LiqHeatmapResult | null;
+  optionsGex?: OptionsGexResult | null;
+  forceOrders?: ForceOrderEvent[];
   g5Preview?: Gate5CanvasPreview | null;
   g5PreviewHovered?: boolean;
   backtestTrades?: BacktestTrade[];
@@ -163,6 +170,9 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
   openLots = [],
   openCampaigns = [],
   expectedMove = null,
+  liqHeatmap = null,
+  optionsGex = null,
+  forceOrders = [],
   g5Preview = null,
   g5PreviewHovered = false,
   backtestTrades = [],
@@ -211,6 +221,9 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
     openLots,
     openCampaigns,
     expectedMove,
+    liqHeatmap,
+    optionsGex,
+    forceOrders,
     g5Preview,
     g5PreviewHovered,
     backtestTrades,
@@ -249,6 +262,9 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
       openLots,
       openCampaigns,
       expectedMove,
+      liqHeatmap,
+      optionsGex,
+      forceOrders,
       g5Preview,
       g5PreviewHovered,
       backtestTrades,
@@ -276,6 +292,11 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
     overlays,
     aiAnnotations,
     openLots,
+    openCampaigns,
+    expectedMove,
+    liqHeatmap,
+    optionsGex,
+    forceOrders,
     g5Preview,
     g5PreviewHovered,
     backtestTrades,
@@ -487,6 +508,186 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
         ctx.beginPath();
         ctx.rect(plot.left, plot.top, plot.width, plot.height);
         ctx.clip();
+
+        // 1b. OPT-IN OVERLAY: CoinGlass-Style Liquidation Heatmap ([ LIQ MAP ], default OFF)
+        const derivDimAlpha = anim.blend > 0.01 ? Math.max(0.25, 1 - 0.65 * anim.blend) : 1;
+        if (state.overlays.liqMap && state.liqHeatmap && state.liqHeatmap.available) {
+          ctx.save();
+          ctx.globalAlpha = derivDimAlpha;
+          const hm = state.liqHeatmap;
+          const maxHistW = Math.min(58, plot.width * 0.095);
+
+          for (const b of hm.buckets) {
+            if (b.intensity < 0.07) continue;
+            if (b.priceHigh < bounds.minPrice || b.priceLow > bounds.maxPrice) continue;
+            const yTop = priceToY(b.priceHigh, bounds, plot);
+            const yBot = priceToY(b.priceLow, bounds, plot);
+            const bandH = Math.max(1.5, yBot - yTop);
+            const t = b.intensity;
+
+            // Dark mode: deep-violet -> amber-gold glow; Light mode: indigo -> warm amber tint
+            let bandFill: string;
+            let histFill: string;
+            if (isLight) {
+              if (t >= 0.55) {
+                const alpha = 0.1 + (t - 0.55) * 0.3;
+                bandFill = `rgba(194, 120, 14, ${alpha.toFixed(3)})`;
+                histFill = `rgba(194, 120, 14, ${(alpha + 0.34).toFixed(3)})`;
+              } else {
+                const alpha = 0.045 + t * 0.14;
+                bandFill = `rgba(79, 70, 229, ${alpha.toFixed(3)})`;
+                histFill = `rgba(79, 70, 229, ${(alpha + 0.25).toFixed(3)})`;
+              }
+            } else {
+              if (t >= 0.55) {
+                const alpha = 0.12 + (t - 0.55) * 0.38;
+                bandFill = `rgba(245, 184, 65, ${alpha.toFixed(3)})`;
+                histFill = `rgba(245, 184, 65, ${(alpha + 0.36).toFixed(3)})`;
+              } else {
+                const alpha = 0.055 + t * 0.18;
+                bandFill = `rgba(124, 58, 237, ${alpha.toFixed(3)})`;
+                histFill = `rgba(139, 92, 246, ${(alpha + 0.26).toFixed(3)})`;
+              }
+            }
+
+            // Full-width translucent liquidity band behind candles
+            ctx.fillStyle = bandFill;
+            ctx.fillRect(plot.left, yTop, plot.width, bandH);
+
+            // Quiet right-edge intensity histogram bar
+            const histW = Math.max(2, t * maxHistW);
+            ctx.fillStyle = histFill;
+            ctx.fillRect(plot.right - histW, yTop, histW, Math.max(1, bandH - 0.5));
+          }
+
+          // Subtle live @forceOrder liquidation blip markers along recent candle x
+          if (state.forceOrders && state.forceOrders.length > 0) {
+            const recentLiqs = state.forceOrders.slice(-16);
+            const nowWall = Date.now();
+            recentLiqs.forEach((evt, idx) => {
+              if (evt.price < bounds.minPrice || evt.price > bounds.maxPrice) return;
+              const ly = priceToY(evt.price, bounds, plot);
+              const ageSec = Math.max(0, (nowWall - evt.timestamp) / 1000);
+              const fade = Math.max(0.28, Math.min(0.95, 1 - ageSec / 600));
+              const bx = plot.right - 10 - (recentLiqs.length - 1 - idx) * 5;
+              if (bx < plot.left + 8) return;
+              const isShortLiq = evt.liquidatedSide === 'SHORT';
+              const radius = Math.max(2.5, Math.min(5.5, 2.2 + Math.log10(Math.max(100, evt.notionalUsd)) * 0.55));
+              ctx.save();
+              ctx.globalAlpha = derivDimAlpha * fade;
+              ctx.fillStyle = isShortLiq ? palette.inflow : palette.outflow;
+              ctx.beginPath();
+              ctx.moveTo(bx, ly - radius);
+              ctx.lineTo(bx + radius, ly);
+              ctx.lineTo(bx, ly + radius);
+              ctx.lineTo(bx - radius, ly);
+              ctx.closePath();
+              ctx.fill();
+              ctx.restore();
+            });
+          }
+          ctx.restore();
+        }
+
+        // 1c. OPT-IN OVERLAY: Deribit Black-76 Options GEX Hairlines ([ GEX / OPTIONS ], default OFF)
+        if (state.overlays.gexOptions && state.optionsGex && state.optionsGex.available) {
+          ctx.save();
+          ctx.globalAlpha = derivDimAlpha;
+          const gex = state.optionsGex;
+          if (gex.scope === 'DIRECT') {
+            const gexLines: Array<{
+              price: number | null;
+              label: string;
+              stroke: string;
+              textColor: string;
+              dash: number[];
+              width: number;
+            }> = [
+              {
+                price: gex.callWall,
+                label: `CALL WALL ${gex.callWall ? formatAxisPrice(gex.callWall) : ''}`,
+                stroke: `rgba(${upRgb}, 0.72)`,
+                textColor: palette.inflow,
+                dash: [6, 4],
+                width: 1.15,
+              },
+              {
+                price: gex.putWall,
+                label: `PUT WALL ${gex.putWall ? formatAxisPrice(gex.putWall) : ''}`,
+                stroke: `rgba(${downRgb}, 0.72)`,
+                textColor: palette.outflow,
+                dash: [6, 4],
+                width: 1.15,
+              },
+              {
+                price: gex.gammaFlip,
+                label: `GAMMA FLIP ${gex.gammaFlip ? formatAxisPrice(gex.gammaFlip) : ''}`,
+                stroke: `rgba(${macroRgb}, 0.85)`,
+                textColor: palette.macro,
+                dash: [2, 3],
+                width: 1.3,
+              },
+              {
+                price: gex.maxPain,
+                label: `MAX PAIN${gex.daysToExpiry ? ` (${gex.daysToExpiry}d)` : ''}`,
+                stroke: isLight ? 'rgba(79, 70, 229, 0.62)' : 'rgba(167, 139, 250, 0.68)',
+                textColor: isLight ? '#4f46e5' : '#c4b5fd',
+                dash: [4, 4],
+                width: 1.1,
+              },
+            ];
+
+            for (const item of gexLines) {
+              if (item.price === null || !Number.isFinite(item.price)) continue;
+              if (item.price < bounds.minPrice || item.price > bounds.maxPrice) continue;
+              const gy = Math.round(priceToY(item.price, bounds, plot)) + 0.5;
+              if (gy < plot.top + 4 || gy > plot.bottom - 4) continue;
+
+              ctx.save();
+              ctx.strokeStyle = item.stroke;
+              ctx.lineWidth = item.width;
+              ctx.setLineDash(item.dash);
+              ctx.beginPath();
+              ctx.moveTo(plot.left, gy);
+              ctx.lineTo(plot.right, gy);
+              ctx.stroke();
+              ctx.restore();
+
+              ctx.font = '600 8.5px "JetBrains Mono", monospace';
+              const tw = ctx.measureText(item.label).width;
+              const tagX = plot.left + 6;
+              ctx.fillStyle = palette.bgPill;
+              ctx.fillRect(tagX - 2, gy - 11, tw + 6, 10);
+              ctx.fillStyle = item.textColor;
+              ctx.textAlign = 'left';
+              ctx.textBaseline = 'bottom';
+              ctx.fillText(item.label, tagX + 1, gy - 1.5);
+            }
+          } else {
+            // Altcoin BTC macro spillover badge inside top-left of plot
+            const spillParts = [
+              'BTC GEX SPILLOVER',
+              gex.gammaRegime === 'POSITIVE_PIN' ? '+GEX PIN' : '-GEX ACCEL',
+              gex.gammaFlip ? `FLIP ${formatAxisPrice(gex.gammaFlip)}` : null,
+              gex.maxPain ? `PAIN ${formatAxisPrice(gex.maxPain)}` : null,
+            ].filter(Boolean);
+            const spillText = spillParts.join(' · ');
+            ctx.font = '600 9px "JetBrains Mono", monospace';
+            const tw = ctx.measureText(spillText).width;
+            const bx = plot.left + 8;
+            const by = plot.top + 28;
+            ctx.fillStyle = palette.bgTooltip;
+            ctx.fillRect(bx, by, tw + 12, 16);
+            ctx.strokeStyle = `rgba(${macroRgb}, 0.45)`;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(bx + 0.5, by + 0.5, tw + 11, 15);
+            ctx.fillStyle = palette.macro;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(spillText, bx + 6, by + 8);
+          }
+          ctx.restore();
+        }
 
         // Resolve active Volume Profile (full 1,000-candle structural vs visible zoomed viewport)
         let activeVolumeProfile = state.volumeProfile;
@@ -1555,6 +1756,7 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
         }
 
         // 7b. Off-screen Volume Profile POC / VAH / VAL corner pill (when any lie outside visible Y-axis)
+        let topRightBadgeOffsetY = 6;
         if (state.overlays.volumeProfile && activeVolumeProfile) {
           const offscreenParts: string[] = [];
           const vpItems: Array<{ label: string; price: number }> = [
@@ -1576,7 +1778,7 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             const pillW = textW + 14;
             const pillH = 18;
             const pillX = Math.max(plot.left + 8, plot.right - pillW - 8);
-            const pillY = plot.top + 6;
+            const pillY = plot.top + topRightBadgeOffsetY;
 
             ctx.fillStyle = palette.bgTooltip;
             ctx.fillRect(pillX, pillY, pillW, pillH);
@@ -1585,6 +1787,53 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
             ctx.strokeRect(pillX + 0.5, pillY + 0.5, pillW - 1, pillH - 1);
 
             ctx.fillStyle = palette.vpBadgeText;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(badgeText, pillX + 7, pillY + pillH / 2);
+            topRightBadgeOffsetY += pillH + 5;
+          }
+        }
+
+        // 7c. Off-screen Deribit Options GEX corner pill (when direct GEX levels lie outside visible Y-axis)
+        if (
+          state.overlays.gexOptions &&
+          state.optionsGex &&
+          state.optionsGex.available &&
+          state.optionsGex.scope === 'DIRECT'
+        ) {
+          const gex = state.optionsGex;
+          const offscreenGex: string[] = [];
+          const gexItems: Array<{ label: string; price: number | null }> = [
+            { label: 'CALL', price: gex.callWall },
+            { label: 'FLIP', price: gex.gammaFlip },
+            { label: 'PAIN', price: gex.maxPain },
+            { label: 'PUT', price: gex.putWall },
+          ];
+          for (const item of gexItems) {
+            if (item.price === null || !Number.isFinite(item.price)) continue;
+            if (item.price > bounds.maxPrice) {
+              offscreenGex.push(`↑ ${item.label} ${formatAxisPrice(item.price)}`);
+            } else if (item.price < bounds.minPrice) {
+              offscreenGex.push(`↓ ${item.label} ${formatAxisPrice(item.price)}`);
+            }
+          }
+          if (offscreenGex.length > 0) {
+            const regimeShort = gex.gammaRegime === 'POSITIVE_PIN' ? '+GEX' : '-GEX';
+            const badgeText = `${regimeShort} · ${offscreenGex.join(' · ')}`;
+            ctx.font = '9.5px "JetBrains Mono", monospace';
+            const textW = ctx.measureText(badgeText).width;
+            const pillW = textW + 14;
+            const pillH = 18;
+            const pillX = Math.max(plot.left + 8, plot.right - pillW - 8);
+            const pillY = plot.top + topRightBadgeOffsetY;
+
+            ctx.fillStyle = palette.bgTooltip;
+            ctx.fillRect(pillX, pillY, pillW, pillH);
+            ctx.strokeStyle = `rgba(${macroRgb}, 0.45)`;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(pillX + 0.5, pillY + 0.5, pillW - 1, pillH - 1);
+
+            ctx.fillStyle = palette.macro;
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
             ctx.fillText(badgeText, pillX + 7, pillY + pillH / 2);
@@ -1749,6 +1998,71 @@ export const InfernoQuantCanvas: React.FC<InfernoQuantCanvasProps> = ({
               priceAxisX + 4,
               beY
             );
+          }
+        }
+
+        // Right-axis collision-safe pills for active Deribit Options GEX structural levels
+        if (
+          state.overlays.gexOptions &&
+          state.optionsGex &&
+          state.optionsGex.available &&
+          state.optionsGex.scope === 'DIRECT'
+        ) {
+          const gex = state.optionsGex;
+          const gexAxisPills: Array<{
+            price: number | null;
+            tag: string;
+            fg: string;
+            bg: string;
+            border: string;
+          }> = [
+            {
+              price: gex.gammaFlip,
+              tag: 'FLIP',
+              fg: palette.macro,
+              bg: palette.macroBg,
+              border: palette.macro,
+            },
+            {
+              price: gex.callWall,
+              tag: 'C-WALL',
+              fg: palette.inflow,
+              bg: palette.pnlPosBg,
+              border: palette.inflow,
+            },
+            {
+              price: gex.putWall,
+              tag: 'P-WALL',
+              fg: palette.outflow,
+              bg: palette.pnlNegBg,
+              border: palette.outflow,
+            },
+            {
+              price: gex.maxPain,
+              tag: 'PAIN',
+              fg: isLight ? '#4f46e5' : '#c4b5fd',
+              bg: palette.bgTooltip,
+              border: isLight ? '#4f46e5' : '#8b5cf6',
+            },
+          ];
+
+          for (const pill of gexAxisPills) {
+            if (pill.price === null || !Number.isFinite(pill.price)) continue;
+            const py = priceToY(pill.price, bounds, plot);
+            if (py < plot.top + 8 || py > plot.bottom - 8) continue;
+            if (hasAxisPillCollision(py, occupiedAxisYs, 20)) continue;
+            occupiedAxisYs.push(py);
+
+            ctx.fillStyle = pill.bg;
+            ctx.fillRect(priceAxisX + 1, Math.round(py - 7), PRICE_AXIS_WIDTH - 2, 14);
+            ctx.strokeStyle = pill.border;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(priceAxisX + 1.5, Math.round(py - 6.5), PRICE_AXIS_WIDTH - 3, 13);
+            ctx.font = '600 8.5px "JetBrains Mono", monospace';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = pill.fg;
+            ctx.fillText(pill.tag, priceAxisX + 4, py);
           }
         }
 
