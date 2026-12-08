@@ -5,6 +5,10 @@ import {
   ClipboardPaste,
   Copy,
   Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
   Moon,
   Play,
   ShieldCheck,
@@ -16,6 +20,10 @@ import {
 import { useTheme } from '../context/ThemeContext';
 import { usePwaInstall } from '../hooks/usePwaInstall';
 import type { FinnhubStatusSnapshot } from '../services/finnhubStream';
+import {
+  testUserGeminiKeyDirect,
+  type TestUserGeminiKeyResult,
+} from '../services/socraticTutorService';
 import {
   applyWorkspaceBackup,
   downloadWorkspaceBackupFile,
@@ -53,6 +61,10 @@ interface SettingsModalProps {
   onResetPaperJournal: () => void;
   tutorModel: string;
   onSaveTutorModel: (model: string) => void;
+  userGeminiKey: string;
+  onSaveUserGeminiKey: (key: string) => void;
+  focusSection?: 'byok' | null;
+  onFocusSectionConsumed?: () => void;
   onResetBaseline: () => void;
   onRunSystemAudit: () => Promise<SystemAuditReport>;
 }
@@ -77,6 +89,7 @@ const CONTRAST_OPTIONS: Array<{ value: TrailContrast; label: string }> = [
 
 const TUTOR_MODEL_PRESETS = [
   'gemini-4-hydrogen',
+  'gemini-2.5-flash',
   'gemini-3.1-flash-lite',
   'gemini-4-neon',
 ] as const;
@@ -102,6 +115,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onResetPaperJournal,
   tutorModel,
   onSaveTutorModel,
+  userGeminiKey,
+  onSaveUserGeminiKey,
+  focusSection = null,
+  onFocusSectionConsumed,
   onResetBaseline,
   onRunSystemAudit,
 }) => {
@@ -111,6 +128,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [finnhubDraft, setFinnhubDraft] = useState<string>(finnhubApiKey);
   const [equityDraft, setEquityDraft] = useState<string>(String(paperEquityUsd));
   const [modelDraft, setModelDraft] = useState<string>(tutorModel);
+  const [byokDraft, setByokDraft] = useState<string>(userGeminiKey);
+  const [showByokKey, setShowByokKey] = useState<boolean>(false);
+  const [byokTesting, setByokTesting] = useState<boolean>(false);
+  const [byokTestResult, setByokTestResult] = useState<TestUserGeminiKeyResult | null>(null);
+  const [byokSavedNotice, setByokSavedNotice] = useState<string | null>(null);
+  const byokSectionRef = useRef<HTMLDivElement | null>(null);
+  const byokInputRef = useRef<HTMLInputElement | null>(null);
   const [cryptoThreshDraft, setCryptoThreshDraft] = useState<string>(String(whaleThresholds.crypto));
   const [goldThreshDraft, setGoldThreshDraft] = useState<string>(String(whaleThresholds.gold));
   const [eqThreshDraft, setEqThreshDraft] = useState<string>(String(whaleThresholds.equitiesBonds));
@@ -140,6 +164,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setFinnhubDraft(finnhubApiKey);
     setEquityDraft(String(paperEquityUsd));
     setModelDraft(tutorModel);
+    setByokDraft(userGeminiKey);
     setCryptoThreshDraft(String(whaleThresholds.crypto));
     setGoldThreshDraft(String(whaleThresholds.gold));
     setEqThreshDraft(String(whaleThresholds.equitiesBonds));
@@ -147,15 +172,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (open) {
       setLastBackupAt(getLastBackupTimestamp());
       setBackupError(null);
+    } else {
+      setShowByokKey(false);
     }
   }, [
     eulerpoolToken,
     finnhubApiKey,
     paperEquityUsd,
     tutorModel,
+    userGeminiKey,
     whaleThresholds,
     open,
   ]);
+
+  useEffect(() => {
+    if (!open || focusSection !== 'byok') return;
+    const rafId = window.requestAnimationFrame(() => {
+      byokSectionRef.current?.scrollIntoView({ behavior: 'instant', block: 'start' });
+      byokInputRef.current?.focus({ preventScroll: true });
+      onFocusSectionConsumed?.();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [open, focusSection, onFocusSectionConsumed]);
 
   useEffect(() => {
     if (!open) return;
@@ -336,6 +374,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       await promptInstall();
     } finally {
       setInstallPromptBusy(false);
+    }
+  };
+
+  const handleSaveByokKeyClick = () => {
+    const cleaned = byokDraft.trim();
+    onSaveUserGeminiKey(cleaned);
+    setByokDraft(cleaned);
+    setByokTestResult(null);
+    setByokSavedNotice(
+      cleaned ? 'Key saved locally — Socratic Tutor will call Google directly from your browser.' : 'Personal key removed — reverted to server route.'
+    );
+  };
+
+  const handleClearByokKeyClick = () => {
+    setByokDraft('');
+    setShowByokKey(false);
+    setByokTestResult(null);
+    onSaveUserGeminiKey('');
+    setByokSavedNotice('Personal key cleared — Tutor reverted to server proxy.');
+  };
+
+  const handleTestByokKeyClick = async () => {
+    const keyToTest = byokDraft.trim() || userGeminiKey.trim();
+    if (byokTesting) return;
+    setByokTesting(true);
+    setByokSavedNotice(null);
+    try {
+      const result = await testUserGeminiKeyDirect(keyToTest, modelDraft.trim() || tutorModel);
+      setByokTestResult(result);
+    } finally {
+      setByokTesting(false);
     }
   };
 
@@ -809,7 +878,144 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Socratic Tutor Model (Server-Side /api/tutor) */}
+          {/* Gemini API Key · Optional BYOK (Direct from Browser) */}
+          <div
+            ref={byokSectionRef}
+            data-testid="settings-byok-gemini"
+            className="py-3.5"
+          >
+            <div className="flex items-baseline justify-between gap-2">
+              <label
+                htmlFor="byok-gemini-key-input"
+                className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)]"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-[var(--accent-macro)]" strokeWidth={1.75} />
+                <span>Gemini API Key · Optional BYOK</span>
+              </label>
+              <span
+                data-testid="settings-byok-mode-badge"
+                className={`rounded-[var(--radius-chip)] border px-1.5 py-0.5 font-mono text-[9.5px] font-medium ${
+                  userGeminiKey
+                    ? 'border-[var(--accent-inflow)]/45 bg-[var(--accent-inflow)]/10 text-[var(--accent-inflow)]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)]'
+                }`}
+              >
+                {userGeminiKey ? 'BYOK DIRECT ACTIVE' : 'SERVER PROXY DEFAULT'}
+              </span>
+            </div>
+
+            <div className="mt-2 flex items-center gap-1.5">
+              <div className="relative flex min-w-0 flex-1 items-center">
+                <input
+                  ref={byokInputRef}
+                  id="byok-gemini-key-input"
+                  type={showByokKey ? 'text' : 'password'}
+                  value={byokDraft}
+                  onChange={(e) => {
+                    setByokDraft(e.target.value);
+                    setByokSavedNotice(null);
+                  }}
+                  placeholder="AIza..."
+                  autoComplete="off"
+                  spellCheck={false}
+                  data-testid="settings-byok-input"
+                  className="w-full rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-app)] py-1.5 pr-8 pl-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/60 focus:border-[var(--accent-macro)] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowByokKey((prev) => !prev)}
+                  aria-label={showByokKey ? 'Hide Gemini API key' : 'Show Gemini API key'}
+                  data-testid="settings-byok-toggle-visibility"
+                  className="absolute right-1.5 inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--radius-chip)] text-[var(--text-muted)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:text-[var(--text-primary)]"
+                >
+                  {showByokKey ? (
+                    <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  )}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handleSaveByokKeyClick}
+                data-testid="settings-byok-save"
+                className="cursor-pointer whitespace-nowrap rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[10.5px] font-medium text-[var(--text-primary)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:border-[var(--border-strong)]"
+              >
+                Save Key
+              </button>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={byokTesting || (byokDraft.trim().length === 0 && userGeminiKey.length === 0)}
+                  onClick={() => void handleTestByokKeyClick()}
+                  data-testid="settings-byok-test"
+                  className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-control)] border border-[var(--accent-macro)]/50 bg-[var(--bg-app)] px-2.5 py-1 font-mono text-[10px] font-medium text-[var(--accent-macro)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <span>{byokTesting ? 'Testing...' : 'Test Key'}</span>
+                </button>
+                {(userGeminiKey.length > 0 || byokDraft.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={handleClearByokKeyClick}
+                    data-testid="settings-byok-clear"
+                    className="cursor-pointer whitespace-nowrap rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-1 font-mono text-[10px] font-medium text-[var(--text-muted)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:text-[var(--text-primary)]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="settings-byok-aistudio-link"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-macro)] transition-colors hover:underline"
+              >
+                <span>Get a free Gemini API key in Google AI Studio</span>
+                <ExternalLink className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+              </a>
+            </div>
+
+            {byokTestResult && (
+              <div
+                role="status"
+                data-testid="settings-byok-status"
+                className={`mt-2 flex items-start gap-2 rounded-[var(--radius-control)] border px-2.5 py-1.5 font-mono text-[10.5px] ${
+                  byokTestResult.ok
+                    ? 'border-[var(--accent-inflow)]/45 bg-[var(--accent-inflow)]/10 text-[var(--accent-inflow)]'
+                    : 'border-[var(--accent-outflow)]/45 bg-[var(--accent-outflow)]/10 text-[var(--accent-outflow)]'
+                }`}
+              >
+                {byokTestResult.ok ? (
+                  <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                ) : (
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                )}
+                <span className="break-words">
+                  {byokTestResult.ok ? byokTestResult.label : byokTestResult.error || byokTestResult.label}
+                </span>
+              </div>
+            )}
+
+            {byokSavedNotice && !byokTestResult && (
+              <div
+                data-testid="settings-byok-status"
+                className="mt-2 rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-1.5 font-mono text-[10px] text-[var(--text-secondary)]"
+              >
+                {byokSavedNotice}
+              </div>
+            )}
+
+            <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+              Stored locally in this browser only. Calls Google directly from your device—never sent to this server.
+            </p>
+          </div>
+
+          {/* Socratic Tutor Model */}
           <div className="py-3.5">
             <div className="flex items-baseline justify-between gap-2">
               <label
@@ -819,11 +1025,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Gemini Socratic Tutor Model
               </label>
               <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                Server Route (/api/tutor)
+                {userGeminiKey ? 'Direct Browser (BYOK)' : 'Server Route (/api/tutor)'}
               </span>
             </div>
             <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-              Selects the Gemini model used by the server-side Socratic Tutor. Offline Quant Audit works anytime.
+              Selects the Gemini model used by the Socratic Tutor. Auto-falls back to <span className="font-mono text-[var(--text-secondary)]">gemini-2.5-flash</span> if a preview model is unavailable in BYOK mode.
             </p>
             <div className="mt-2 flex items-center gap-2">
               <input
@@ -833,13 +1039,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(e) => setModelDraft(e.target.value)}
                 placeholder="gemini-4-hydrogen"
                 data-testid="settings-tutor-model-input"
-                className="min-w-0 flex-1 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] focus:border-[var(--accent-macro)] focus:outline-none"
+                className="min-w-0 flex-1 rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] focus:border-[var(--accent-macro)] focus:outline-none"
               />
               <button
                 type="button"
                 onClick={() => onSaveTutorModel(modelDraft)}
                 data-testid="settings-tutor-model-save"
-                className="cursor-pointer whitespace-nowrap border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
+                className="cursor-pointer whitespace-nowrap rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
               >
                 Apply Model
               </button>
@@ -853,7 +1059,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     setModelDraft(preset);
                     onSaveTutorModel(preset);
                   }}
-                  className={`cursor-pointer border px-2 py-0.5 font-mono text-[9.5px] transition-colors ${
+                  className={`cursor-pointer rounded-[var(--radius-chip)] border px-2 py-0.5 font-mono text-[9.5px] transition-colors ${
                     tutorModel === preset
                       ? 'border-[var(--accent-macro)]/50 bg-[var(--bg-app)] text-[var(--accent-macro)]'
                       : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'

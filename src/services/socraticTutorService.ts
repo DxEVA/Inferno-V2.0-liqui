@@ -15,10 +15,7 @@ import type {
 } from '../quant/types';
 import type { DashboardSnapshot } from '../types/liquidity';
 import type { CryptoSectorTutorSummary } from './cryptoSectorFlow';
-import {
-  formatCatalystsForTutor,
-  type CryptoCatalystItem,
-} from './newsFeed';
+import type { CryptoCatalystItem } from './newsFeed';
 import type {
   LedgerReportData,
   LedgerReportGroupBy,
@@ -26,6 +23,25 @@ import type {
   PaperFillRecord,
 } from './paperJournal';
 import type { TradeMemoryContext } from './tradeMemory';
+import {
+  buildSystemInstructionWithContext,
+  DEFAULT_TUTOR_MODEL,
+  DIRECT_BYOK_FALLBACK_MODEL,
+  formatTelemetryForMentorPrompt,
+  SOCRATIC_SYSTEM_INSTRUCTION,
+  TUTOR_TOOL_DECLARATIONS,
+  VALID_MODEL_PATTERN,
+} from './tutorPromptSpec';
+
+export {
+  buildSystemInstructionWithContext,
+  DEFAULT_TUTOR_MODEL,
+  DIRECT_BYOK_FALLBACK_MODEL,
+  formatTelemetryForMentorPrompt,
+  SOCRATIC_SYSTEM_INSTRUCTION,
+  TUTOR_TOOL_DECLARATIONS,
+  VALID_MODEL_PATTERN,
+};
 
 export interface TutorGateTelemetry {
   gate: number;
@@ -180,11 +196,14 @@ export interface AgentWireContent {
   parts: unknown[];
 }
 
+export type TutorTransportMode = 'DIRECT_BYOK' | 'SERVER_PROXY';
+
 export interface TutorChatMessage {
   id: string;
   role: 'user' | 'mentor';
   text: string;
   engine?: 'GEMINI' | 'OFFLINE';
+  transportMode?: TutorTransportMode;
   model?: string;
   requestedModel?: string;
   fallbackUsed?: boolean;
@@ -200,11 +219,11 @@ export interface TutorChatMessage {
 }
 
 export const MAX_STEPS = 4;
-export const DEFAULT_TUTOR_MODEL = 'gemini-4-hydrogen';
 export const TUTOR_MODEL_STORAGE_KEY = 'liquidity_radar_tutor_model_v1';
+export const USER_GEMINI_KEY_STORAGE_KEY = 'inferno_user_gemini_key';
+export const USER_GEMINI_KEY_CHANGED_EVENT = 'inferno:user-gemini-key-changed';
 
 const RETIRED_STORED_MODELS = new Set([
-  'gemini-2.5-flash',
   'gemini-2.0-flash',
   'gemini-2.0-pro',
   'gemini-2.0-flash-thinking',
@@ -213,15 +232,85 @@ const RETIRED_STORED_MODELS = new Set([
   'gemini-pro',
 ]);
 
-export const SOCRATIC_SYSTEM_INSTRUCTION = `You are a senior Jane Street quantitative trading desk mentor running strict maieutic (Socratic) interrogation with live chart annotation, Crane Strike quant engine, and Trade Memory tools.
+/**
+ * Scrubs any personal Gemini API key or `AIza...` token from logs, traces, or error strings.
+ */
+export function sanitizeApiKeyFromText(text: string, apiKey?: string | null): string {
+  let out = String(text ?? '');
+  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (trimmedKey.length >= 8) {
+    out = out.split(trimmedKey).join('[REDACTED_KEY]');
+  }
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]');
+  return out;
+}
 
-HARD RULES (NEVER VIOLATE):
-1. NEVER give buy, sell, long, short, or position-sizing recommendations.
-2. NEVER quote raw JSON property names, camelCase keys, snake_case enum tokens, or code syntax. NEVER use backticks or identifiers like hurstRegime, cvd1sUsd, spreadBps, rrRatio, nearestObDistPct, RANDOM_WALK_VETO, or DISCRETIONARY_OVERRIDE.
-3. NEVER invent or guess price coordinates, Crane scores, Hurst values, historical trade stats, or gate verdicts. Use chart tools (mark_trendline, mark_support_resistance, mark_volume_profile, mark_order_blocks, clear_annotations) to snap live chart geometry, run_crane_strike_audit to evaluate any Binance USDT pair through the exact 6-gate engine, scan_crane_radar to scan and rank the institutional crypto roster, render_ledger_report to chart ledger attribution by sector/playbook/symbol/UTC rollup, query_trade_memory to inspect condition-ranked historical trades, and save_desk_lesson to persist a concise Desk Rule (max 3) or trade post-mortem.
-4. When tools have executed and returned exact coordinates, trade memory stats, ledger attribution reports, or Crane Strike audit/radar results, summarize the key finding briefly in 1 plain-English sentence using the exact returned numbers, then ask ONE razor-sharp Socratic question testing whether the setup actually holds positive expectancy against Gate 0 macro flow, Fear & Greed sentiment, Hurst H_t, historical Desk Rules, and active vetoes.
-5. Speak in clean, terse institutional trading English (for example: "Hurst is 0.535—dead inside the random-walk band", "1s CVD is -$493", "spread is 0.002 bps", "a discretionary override").
-6. Reply in STRICTLY 2 to 3 sharp, plain-prose sentences (zero bullet lists, zero textbook lectures, zero praise for weak reasoning) grounded in the exact live numbers supplied in the desk telemetry briefing, and end EVERY response with ONE pointed Socratic question.`;
+/**
+ * Detects server-proxy Gemini errors (geo-block, quota/rate-limit, or missing server key)
+ * where adding a personal BYOK Gemini key resolves the issue directly from the user's browser.
+ */
+export function isRecoverableServerTutorError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('user location is not supported') ||
+    lower.includes('location is not supported') ||
+    lower.includes('failed_precondition') ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate_limited') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota') ||
+    lower.includes('api_key_missing') ||
+    lower.includes('gemini_api_key is not configured') ||
+    lower.includes('not configured in the server environment')
+  );
+}
+
+export function getStoredUserGeminiKey(
+  storage?: Pick<Storage, 'getItem'> | null
+): string {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    if (!store) return '';
+    return store.getItem(USER_GEMINI_KEY_STORAGE_KEY)?.trim() ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveUserGeminiKey(
+  key: string,
+  storage?: Pick<Storage, 'setItem' | 'removeItem'> | null
+): string {
+  const cleaned = key.trim();
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    if (store) {
+      if (cleaned) {
+        store.setItem(USER_GEMINI_KEY_STORAGE_KEY, cleaned);
+      } else {
+        store.removeItem(USER_GEMINI_KEY_STORAGE_KEY);
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(
+        new CustomEvent(USER_GEMINI_KEY_CHANGED_EVENT, {
+          detail: { configured: cleaned.length > 0 },
+        })
+      );
+    }
+  } catch {
+    // Ignore storage errors cleanly
+  }
+  return cleaned;
+}
+
+export function clearUserGeminiKey(
+  storage?: Pick<Storage, 'setItem' | 'removeItem'> | null
+): void {
+  saveUserGeminiKey('', storage);
+}
 
 export function getStoredTutorModel(storage?: Pick<Storage, 'getItem'> | null): string {
   try {
@@ -469,226 +558,8 @@ export function buildTutorTelemetryContext(params: {
   };
 }
 
-/**
- * Converts the canonical live telemetry snapshot into clean institutional desk English
- * so Gemini grounds every answer in exact live metrics without parroting camelCase JSON keys.
- */
-export function formatTelemetryForMentorPrompt(t: TutorTelemetryContext): string {
-  const lines: string[] = [];
-  const lensName =
-    t.activeLens === 'inferno-desk'
-      ? 'Inferno Execution Desk'
-      : t.activeLens === 'crypto-flow'
-        ? 'Crypto Sector Flow'
-        : 'Global Liquidity Flow';
-  lines.push(`Active View: ${lensName}`);
-  lines.push(`Execution Desk Status: ${t.executionDeskStatus} (${t.candleCount} candles loaded)`);
-  lines.push(`Macro Liquidity Regime: ${t.macroRegime}`);
-
-  if (t.tier1ZScores.length > 0) {
-    lines.push(
-      `Live Tier-1 Ratios: ${t.tier1ZScores
-        .map((r) => `${r.pair} ${r.value} (${r.zScore >= 0 ? '+' : ''}${r.zScore} sigma)`)
-        .join('; ')}`
-    );
-  }
-  if (t.tier2ZScores.length > 0) {
-    lines.push(
-      `Delayed 15m Tier-2 Ratios: ${t.tier2ZScores
-        .map((r) => `${r.pair} ${r.value} (${r.zScore >= 0 ? '+' : ''}${r.zScore} sigma)`)
-        .join('; ')}`
-    );
-  }
-  if (t.cryptoFearGreed || t.tradfiSentiment) {
-    const parts: string[] = [];
-    if (t.cryptoFearGreed) {
-      const d1 =
-        t.cryptoFearGreed.delta1d !== null
-          ? `, 1D ${t.cryptoFearGreed.delta1d >= 0 ? '+' : ''}${t.cryptoFearGreed.delta1d}`
-          : '';
-      parts.push(
-        `Crypto Fear & Greed ${t.cryptoFearGreed.value}/100 (${t.cryptoFearGreed.classification}${d1})`
-      );
-    }
-    if (t.tradfiSentiment) {
-      parts.push(
-        `TradFi Equity/Credit Mood ${t.tradfiSentiment.value}/100 (${t.tradfiSentiment.classification}, ${t.tradfiSentiment.source === 'EULERPOOL' ? 'Eulerpool live' : 'Tier-2 macro proxy'})`
-      );
-    }
-    lines.push(`Global Sentiment Regime: ${parts.join(' vs. ')}`);
-  }
-
-  if (t.cryptoSectorFlow) {
-    const csf = t.cryptoSectorFlow;
-    const fmtCompactUsd = (val: number): string => {
-      const sign = val >= 0 ? '+' : '-';
-      const abs = Math.abs(val);
-      if (abs >= 1_000_000_000) return `${sign}$${(abs / 1_000_000_000).toFixed(2)}B`;
-      if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
-      if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(0)}K`;
-      return `${sign}$${Math.round(abs)}`;
-    };
-    const inSec = csf.topInflowSectors
-      .map((s) => `${s.name} (${fmtCompactUsd(s.netFlowUSD)}, ${s.weightedPctChange >= 0 ? '+' : ''}${s.weightedPctChange.toFixed(2)}%)`)
-      .join(', ');
-    const outSec = csf.topOutflowSectors
-      .map((s) => `${s.name} (${fmtCompactUsd(s.netFlowUSD)}, ${s.weightedPctChange >= 0 ? '+' : ''}${s.weightedPctChange.toFixed(2)}%)`)
-      .join(', ');
-    const fastestParts: string[] = [];
-    if (csf.fastestInflowCoin) {
-      fastestParts.push(
-        `#1 fastest inflow ${csf.fastestInflowCoin.ticker} (${fmtCompactUsd(csf.fastestInflowCoin.velocityUsdPerMin)}/m)`
-      );
-    }
-    if (csf.fastestOutflowCoin) {
-      fastestParts.push(
-        `#1 fastest outflow ${csf.fastestOutflowCoin.ticker} (${fmtCompactUsd(csf.fastestOutflowCoin.velocityUsdPerMin)}/m)`
-      );
-    }
-    const activeSecText = csf.activeCoinSector
-      ? ` | Active ${csf.activeCoinSector.symbol} sits in ${csf.activeCoinSector.sectorName} (${csf.activeCoinSector.sectorNetFlowUSD >= 0 ? 'tailwind' : 'headwind'} ${fmtCompactUsd(csf.activeCoinSector.sectorNetFlowUSD)}, coin ${fmtCompactUsd(csf.activeCoinSector.coinNetFlowUSD)}${csf.activeCoinSector.isSurging ? ', volume surge active' : ''})`
-      : '';
-    lines.push(
-      `Crypto Sector Flow (UTC Day Binance taker flow): Top inflow sectors [${inSec || 'n/a'}]; top outflow sectors [${outSec || 'n/a'}]${fastestParts.length > 0 ? `; ${fastestParts.join(', ')}` : ''}${activeSecText}`
-    );
-  }
-
-  const tfDisplay = t.htfInterval ? `${t.interval} LTF / ${t.htfInterval} HTF` : t.interval;
-  lines.push(
-    `Instrument: ${t.symbol} ${tfDisplay} (${t.direction} bias) trading at $${t.livePrice.toLocaleString()}`
-  );
-
-  if (t.executionDeskStatus === 'EXECUTION DESK NOT OPENED YET') {
-    lines.push('Execution Engine: Execution desk has not been opened yet (0 candles loaded).');
-  } else {
-    const hurstText =
-      t.hurstAsset !== null
-        ? `${t.hurstAsset.toFixed(3)} (${formatHurstRegimeEnglish(t.hurstRegime)})`
-        : 'not yet available';
-    const ratioHurstText =
-      t.hurstRatio !== null ? `, BTC/PAXG ratio Hurst ${t.hurstRatio.toFixed(3)}` : '';
-    const volZText =
-      t.volatilityZScore !== null ? `, volatility z-score ${t.volatilityZScore.toFixed(2)} sigma` : '';
-    lines.push(`Hurst Exponent: ${hurstText}${ratioHurstText}${volZText}`);
-
-    const scoreSuffix = t.craneScore !== null ? ` (Crane score ${t.craneScore}/100)` : '';
-    const vetoSuffix = t.craneVetoReason ? ` — ${t.craneVetoReason}` : '';
-    const verdictText =
-      t.vetoedByGate !== null
-        ? `${t.craneState}${scoreSuffix} — vetoed at Gate ${t.vetoedByGate}${vetoSuffix}`
-        : t.verdict === 'EXECUTE_THROTTLED'
-          ? `${t.craneState}${scoreSuffix} — throttled execution (half size)`
-          : `${t.craneState}${scoreSuffix}`;
-    lines.push(`Engine State: ${verdictText}`);
-
-    if (t.vpPosition.poc !== null || t.vpPosition.vah !== null || t.vpPosition.val !== null) {
-      const vpParts: string[] = [];
-      if (t.vpPosition.vah !== null) {
-        vpParts.push(
-          `VAH $${t.vpPosition.vah.toLocaleString()} (${t.vpDistancesPct.vahPct !== null ? `${t.vpDistancesPct.vahPct >= 0 ? '+' : ''}${t.vpDistancesPct.vahPct}%` : 'n/a'})`
-        );
-      }
-      if (t.vpPosition.poc !== null) {
-        vpParts.push(
-          `POC $${t.vpPosition.poc.toLocaleString()} (${t.vpDistancesPct.pocPct !== null ? `${t.vpDistancesPct.pocPct >= 0 ? '+' : ''}${t.vpDistancesPct.pocPct}%` : 'n/a'})`
-        );
-      }
-      if (t.vpPosition.val !== null) {
-        vpParts.push(
-          `VAL $${t.vpPosition.val.toLocaleString()} (${t.vpDistancesPct.valPct !== null ? `${t.vpDistancesPct.valPct >= 0 ? '+' : ''}${t.vpDistancesPct.valPct}%` : 'n/a'})`
-        );
-      }
-      lines.push(`Volume Profile: ${vpParts.join(', ')}`);
-    }
-
-    lines.push(
-      `Nearest Order Block Distance: ${t.nearestObDistPct !== null ? `${t.nearestObDistPct.toFixed(2)}%` : 'none within window'}`
-    );
-    lines.push(`Nearest Gann Harmonic: ${t.nearestGannLevel ?? 'none'}`);
-
-    const spreadText = t.spreadBps !== null ? `${t.spreadBps.toFixed(3)} bps` : 'pending live book';
-    const cvdSign = t.cvd1sUsd >= 0 ? '+' : '-';
-    const absorptionText =
-      t.absorptionIndex !== null
-        ? `, passive absorption index ${t.absorptionIndex.toFixed(2)} sigma (CVD score ${t.cvdScore ?? 0}/100)`
-        : '';
-    lines.push(
-      `Microstructure: top-of-book spread ${spreadText}, 1s CVD ${cvdSign}$${Math.abs(t.cvd1sUsd).toLocaleString()}, 8h funding ${t.fundingRatePct >= 0 ? '+' : ''}${t.fundingRatePct.toFixed(4)}%${absorptionText}`
-    );
-
-    if (t.stopLoss !== null && t.targetPrice !== null && t.rrRatio !== null) {
-      const geomDir = t.riskDirection ?? t.direction;
-      lines.push(
-        `Risk Geometry (${geomDir} setup): stop $${t.stopLoss.toLocaleString()}, target $${t.targetPrice.toLocaleString()}, reward-to-risk ${t.rrRatio.toFixed(2)}R`
-      );
-    }
-
-    if (t.gates.length > 0) {
-      lines.push('Gate 0–5 Breakdown:');
-      for (const g of t.gates) {
-        lines.push(`- Gate ${g.gate} (${g.name}): ${g.status} — ${g.reason}`);
-      }
-    }
-  }
-
-  if (t.recentFills.length > 0) {
-    lines.push('Recent FIFO Fills (newest first):');
-    for (const f of t.recentFills) {
-      const tag =
-        f.executionClass === 'DISCRETIONARY_OVERRIDE'
-          ? `discretionary override past Gate ${f.vetoedByGate ?? '?'}`
-          : 'disciplined execution';
-      lines.push(
-        `- ${f.side} ${f.action.toLowerCase().replace(/_/g, ' ')} ${f.qty} ${f.symbol} at $${f.fillPrice.toLocaleString()} (${tag}; fee $${f.feeUsd.toFixed(2)}, slippage $${f.slippageUsd.toFixed(2)}, realized PnL $${f.realizedPnlUsd.toFixed(2)})`
-      );
-    }
-  } else {
-    lines.push('Recent FIFO Fills: none recorded yet.');
-  }
-
-  if (t.ledgerStats && t.ledgerStats.totalClosedCount > 0) {
-    const ls = t.ledgerStats;
-    const netSign = ls.netR >= 0 ? '+' : '';
-    const grossSign = ls.grossR >= 0 ? '+' : '';
-    const outlierNote =
-      ls.topTradeOutlierPct > 50 ? ' (high tail dependence above 50%)' : '';
-    lines.push(
-      `FIFO Ledger R-Multiple Audit (${ls.totalClosedCount} closed trades, ${ls.rScoredCount} R-scored): Net ${netSign}${ls.netR.toFixed(2)}R vs. Gross ${grossSign}${ls.grossR.toFixed(2)}R, peak-to-trough max drawdown -${ls.maxDrawdownR.toFixed(2)}R, top-trade share ${ls.topTradeOutlierPct.toFixed(1)}%${outlierNote}, total fee and spread drag $${ls.feeDragUsd.toFixed(2)} (-${ls.feeDragR.toFixed(2)}R).`
-    );
-  }
-
-  if (t.lastBacktestSummary) {
-    const bt = t.lastBacktestSummary;
-    const strategyLabel =
-      bt.strategy === 'TURTLE_SYS_2'
-        ? `Turtle System 2${bt.pyramiding ? ' (4-unit pyramiding)' : ' (1-unit)'}`
-        : 'Crane Strike historical replay';
-    const netSign = bt.netR >= 0 ? '+' : '';
-    const grossSign = bt.grossR >= 0 ? '+' : '';
-    lines.push(
-      `Latest Local Zero-Lookahead Backtest (${strategyLabel} on ${bt.symbol} ${bt.interval}, ${bt.barsEvaluated} bars): ${bt.tradesCount} trades, ${bt.winRatePct.toFixed(1)}% win rate, Net ${netSign}${bt.netR.toFixed(2)}R vs. Gross ${grossSign}${bt.grossR.toFixed(2)}R, fee and slippage drag -${bt.feeDragR.toFixed(2)}R ($${bt.feeDragUsd.toFixed(0)}), max drawdown -${bt.maxDrawdownR.toFixed(2)}R, single-trade outlier share ${bt.outlierSharePct.toFixed(1)}%.`
-    );
-  }
-
-  if (t.expectedMove) {
-    const em = t.expectedMove;
-    const tpNote = em.tp1Outside1dEm
-      ? ` — Gate 5 TP1 sits ${em.tp1EmMultiple ? `${em.tp1EmMultiple.toFixed(1)}x ` : ''}outside the 1D expected move`
-      : '';
-    lines.push(
-      `Realized Expected Move (UTC open): 1D ±${em.em1dPct.toFixed(2)}%, 1W ±${em.em1wPct.toFixed(2)}%${tpNote}.`
-    );
-  }
-
-  if (t.catalysts && t.catalysts.length > 0) {
-    const formatted = formatCatalystsForTutor(t.catalysts);
-    if (formatted) {
-      lines.push(`Live Catalysts: ${formatted}`);
-    }
-  }
-
-  return lines.join('\n');
-}
+// `formatTelemetryForMentorPrompt` is imported & re-exported from `./tutorPromptSpec`
+// so Direct Browser BYOK and Server Proxy `/api/tutor` share 100% identical telemetry formatting.
 
 /**
  * Deterministic Offline Jane Street Socratic Quant Analyzer.
@@ -1440,6 +1311,7 @@ export interface RequestGeminiTutorResult {
   model: string;
   requestedModel: string;
   fallbackUsed: boolean;
+  transportMode: TutorTransportMode;
   executedTools: string[];
   richAttachments?: TutorRichAttachment[];
   trace: TutorTraceEntry[];
@@ -1465,12 +1337,389 @@ function normalizeTutorSymbolHint(raw?: unknown): string | null {
   return cleaned.endsWith('USDT') ? cleaned : `${cleaned}USDT`;
 }
 
+const GEMINI_REST_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+interface GeminiRestErrorBody {
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+  };
+}
+
+interface GeminiRestPartLike {
+  text?: string;
+  thought?: boolean;
+  thoughtSignature?: string;
+  functionCall?: {
+    id?: string;
+    name?: string;
+    args?: Record<string, unknown>;
+  };
+}
+
+interface GeminiRestCandidateLike {
+  finishReason?: string;
+  content?: {
+    role?: string;
+    parts?: GeminiRestPartLike[];
+  };
+}
+
+interface GeminiRestResponseBody extends GeminiRestErrorBody {
+  candidates?: GeminiRestCandidateLike[];
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    totalTokenCount?: number;
+  };
+}
+
+export interface CallGeminiDirectResult {
+  payload: ParsedTutorApiPayload;
+  fallbackNote?: string;
+}
+
+function extractGeminiRestErrorMessage(
+  rawText: string,
+  status: number,
+  apiKey: string
+): string {
+  let parsedErr: GeminiRestErrorBody | null = null;
+  try {
+    parsedErr = JSON.parse(rawText) as GeminiRestErrorBody;
+  } catch {
+    // Non-JSON error body
+  }
+  const apiMsg = parsedErr?.error?.message?.trim();
+  const apiStatus = parsedErr?.error?.status?.trim();
+  if (apiMsg) {
+    return sanitizeApiKeyFromText(
+      `Gemini API (${status}${apiStatus ? ` ${apiStatus}` : ''}): ${apiMsg}`,
+      apiKey
+    );
+  }
+  const snippet = rawText.trim().slice(0, 180);
+  return sanitizeApiKeyFromText(
+    snippet ? `Gemini API error (HTTP ${status}): ${snippet}` : `Gemini API error (HTTP ${status}).`,
+    apiKey
+  );
+}
+
+function isDirectModelFallbackEligible(status: number, message: string): boolean {
+  if (status === 404) return true;
+  if (status !== 400) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('model') ||
+    lower.includes('not found') ||
+    lower.includes('not supported') ||
+    lower.includes('location') ||
+    lower.includes('invalid_argument') ||
+    lower.includes('failed_precondition')
+  );
+}
+
 /**
- * Calls the server-side Gemini endpoint (/api/tutor) using a bounded multi-step tool chaining
- * protocol (MAX_STEPS = 4) with verbatim `rawModelContent` preservation (including `thought`,
- * `thoughtSignature`, and `functionCall.id`), cross-symbol tool chaining propagation, Loop Guard
- * deduplication, Claim Guard verification, and structured Reasoning Trace telemetry.
- * Never sends client API keys.
+ * Calls Google Gemini REST API (`generativelanguage.googleapis.com/v1beta`) DIRECTLY from
+ * the user's browser using their personal BYOK key in the `x-goog-api-key` header.
+ * Never sends the personal key to `/api/tutor`, and automatically falls back from unavailable
+ * preview models (`404`/`400`) to `gemini-2.5-flash`.
+ */
+export async function callGeminiDirect(params: {
+  apiKey: string;
+  model: string;
+  contents: AgentWireContent[];
+  systemInstruction: string;
+  forceFinalText?: boolean;
+  transport?: typeof fetch;
+}): Promise<CallGeminiDirectResult> {
+  const apiKey = params.apiKey.trim();
+  if (!apiKey) {
+    throw new Error('Personal Gemini API key is empty.');
+  }
+  const fetchImpl = params.transport ?? fetch;
+  const requestedModel = VALID_MODEL_PATTERN.test(params.model.trim())
+    ? params.model.trim()
+    : DEFAULT_TUTOR_MODEL;
+
+  const invokeModel = async (
+    targetModel: string
+  ): Promise<
+    | { ok: true; data: GeminiRestResponseBody; status: number }
+    | { ok: false; status: number; errorMessage: string }
+  > => {
+    const endpoint = `${GEMINI_REST_BASE}/${encodeURIComponent(targetModel)}:generateContent`;
+    const body: Record<string, unknown> = {
+      systemInstruction: {
+        parts: [{ text: params.systemInstruction }],
+      },
+      contents: params.contents,
+      tools: [{ functionDeclarations: TUTOR_TOOL_DECLARATIONS }],
+    };
+    if (params.forceFinalText) {
+      body.toolConfig = {
+        functionCallingConfig: { mode: 'NONE' },
+      };
+    }
+
+    let res: Response;
+    try {
+      res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Network error reaching Gemini API.';
+      return {
+        ok: false,
+        status: 0,
+        errorMessage: sanitizeApiKeyFromText(`Direct browser request failed: ${msg}`, apiKey),
+      };
+    }
+
+    const rawText = await res.text();
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        errorMessage: extractGeminiRestErrorMessage(rawText, res.status, apiKey),
+      };
+    }
+
+    let data: GeminiRestResponseBody;
+    try {
+      data = JSON.parse(rawText) as GeminiRestResponseBody;
+    } catch {
+      return {
+        ok: false,
+        status: res.status,
+        errorMessage: `Gemini API returned invalid JSON (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, data, status: res.status };
+  };
+
+  let resolvedModel = requestedModel;
+  let fallbackUsed = false;
+  let fallbackNote: string | undefined;
+
+  let outcome = await invokeModel(requestedModel);
+  if (
+    !outcome.ok &&
+    requestedModel !== DIRECT_BYOK_FALLBACK_MODEL &&
+    isDirectModelFallbackEligible(outcome.status, outcome.errorMessage)
+  ) {
+    const primaryError = outcome.errorMessage;
+    const retryOutcome = await invokeModel(DIRECT_BYOK_FALLBACK_MODEL);
+    if (retryOutcome.ok) {
+      outcome = retryOutcome;
+      resolvedModel = DIRECT_BYOK_FALLBACK_MODEL;
+      fallbackUsed = true;
+      fallbackNote = `${requestedModel} returned ${primaryError}; fell back to ${DIRECT_BYOK_FALLBACK_MODEL}.`;
+    } else {
+      throw new Error(
+        sanitizeApiKeyFromText(
+          `${primaryError} (Fallback ${DIRECT_BYOK_FALLBACK_MODEL} also failed: ${retryOutcome.errorMessage})`,
+          apiKey
+        )
+      );
+    }
+  }
+
+  if (!outcome.ok) {
+    throw new Error(sanitizeApiKeyFromText(outcome.errorMessage, apiKey));
+  }
+
+  const data = outcome.data;
+  const firstCandidate = data.candidates?.[0];
+  const rawModelContent = firstCandidate?.content;
+  const rawParts = Array.isArray(rawModelContent?.parts) ? rawModelContent.parts : [];
+  const usageMetadata = parseUsageMetadata(data.usageMetadata);
+  const finishReason =
+    typeof firstCandidate?.finishReason === 'string' ? firstCandidate.finishReason : null;
+
+  const extractedCalls: TutorToolCallItem[] = [];
+  for (const part of rawParts) {
+    if (part?.functionCall?.name) {
+      extractedCalls.push({
+        ...(typeof part.functionCall.id === 'string' && part.functionCall.id
+          ? { id: part.functionCall.id }
+          : {}),
+        name: part.functionCall.name,
+        args:
+          part.functionCall.args && typeof part.functionCall.args === 'object'
+            ? part.functionCall.args
+            : {},
+      });
+    }
+  }
+
+  if (extractedCalls.length > 0 && !params.forceFinalText) {
+    return {
+      fallbackNote,
+      payload: {
+        type: 'tool_calls',
+        functionCalls: extractedCalls,
+        rawModelContent,
+        modelParts: rawParts,
+        model: resolvedModel,
+        requestedModel,
+        fallbackUsed,
+        usageMetadata,
+        finishReason,
+      },
+    };
+  }
+
+  const extracted = extractGeminiResponseText(data);
+  if (!extracted.text) {
+    throw new Error(
+      `Gemini returned an empty response${extracted.finishReason ? ` (finishReason: ${extracted.finishReason})` : ''}.`
+    );
+  }
+
+  return {
+    fallbackNote,
+    payload: {
+      type: 'text',
+      reply: sanitizeApiKeyFromText(extracted.text, apiKey),
+      model: resolvedModel,
+      requestedModel,
+      fallbackUsed,
+      usageMetadata,
+      finishReason: extracted.finishReason,
+    },
+  };
+}
+
+export interface TestUserGeminiKeyResult {
+  ok: boolean;
+  model: string;
+  label: string;
+  fallbackUsed?: boolean;
+  status?: number;
+  error?: string;
+}
+
+/**
+ * Sends a minimal 1-token direct-browser connectivity check to `generativelanguage.googleapis.com`
+ * using the user's BYOK key via `x-goog-api-key` header. Never touches `/api/tutor`.
+ */
+export async function testUserGeminiKeyDirect(
+  apiKey: string,
+  preferredModel = DEFAULT_TUTOR_MODEL,
+  transport?: typeof fetch
+): Promise<TestUserGeminiKeyResult> {
+  const cleanedKey = apiKey.trim();
+  if (!cleanedKey) {
+    return {
+      ok: false,
+      model: preferredModel,
+      label: 'Key required',
+      error: 'Enter a Gemini API key starting with AIza... first.',
+    };
+  }
+
+  const fetchImpl = transport ?? fetch;
+  const candidateModel = VALID_MODEL_PATTERN.test(preferredModel.trim())
+    ? preferredModel.trim()
+    : DEFAULT_TUTOR_MODEL;
+
+  const probeModel = async (
+    targetModel: string
+  ): Promise<{ ok: true; status: number } | { ok: false; status: number; error: string }> => {
+    const endpoint = `${GEMINI_REST_BASE}/${encodeURIComponent(targetModel)}:generateContent`;
+    try {
+      const res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cleanedKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'OK' }] }],
+          generationConfig: { maxOutputTokens: 1 },
+        }),
+      });
+      const rawText = await res.text();
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          error: extractGeminiRestErrorMessage(rawText, res.status, cleanedKey),
+        };
+      }
+      return { ok: true, status: res.status };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Network error reaching Google Gemini API.';
+      return {
+        ok: false,
+        status: 0,
+        error: sanitizeApiKeyFromText(msg, cleanedKey),
+      };
+    }
+  };
+
+  const first = await probeModel(candidateModel);
+  if (first.ok) {
+    return {
+      ok: true,
+      model: candidateModel,
+      label: `Connected (Direct Browser · ${candidateModel})`,
+      fallbackUsed: false,
+      status: first.status,
+    };
+  }
+
+  if (
+    candidateModel !== DIRECT_BYOK_FALLBACK_MODEL &&
+    isDirectModelFallbackEligible(first.status, first.error)
+  ) {
+    const second = await probeModel(DIRECT_BYOK_FALLBACK_MODEL);
+    if (second.ok) {
+      return {
+        ok: true,
+        model: DIRECT_BYOK_FALLBACK_MODEL,
+        label: `Connected (Direct Browser · ${DIRECT_BYOK_FALLBACK_MODEL})`,
+        fallbackUsed: true,
+        status: second.status,
+      };
+    }
+    return {
+      ok: false,
+      model: DIRECT_BYOK_FALLBACK_MODEL,
+      label: 'Connection failed',
+      status: second.status,
+      error: second.error,
+    };
+  }
+
+  return {
+    ok: false,
+    model: candidateModel,
+    label: 'Connection failed',
+    status: first.status,
+    error: first.error,
+  };
+}
+
+/**
+ * Runs the bounded multi-step Socratic Mentor protocol (MAX_STEPS = 4) with verbatim
+ * `rawModelContent` preservation (`thought`, `thoughtSignature`, `functionCall.id`), cross-symbol
+ * tool chaining propagation, Loop Guard deduplication, Claim Guard verification, and structured
+ * Reasoning Trace telemetry.
+ *
+ * Transport routing:
+ * - When a personal BYOK key is present (`userApiKey` or `localStorage.inferno_user_gemini_key`),
+ *   calls Google Gemini REST API DIRECTLY from the user's browser (`x-goog-api-key`) and NEVER
+ *   sends the personal key to `/api/tutor`.
+ * - When no personal BYOK key is configured, routes cleanly through server-side `POST /api/tutor`.
  */
 export async function requestGeminiTutorReply(params: {
   prompt: string;
@@ -1478,6 +1727,7 @@ export async function requestGeminiTutorReply(params: {
   telemetry: TutorTelemetryContext;
   history: Array<{ role: 'user' | 'mentor'; text: string }>;
   tradeMemory?: TradeMemoryContext | null;
+  userApiKey?: string | null;
   onExecuteToolCalls?: (
     calls: TutorToolCallItem[]
   ) => Promise<TutorToolExecutionBundle> | TutorToolExecutionBundle;
@@ -1485,6 +1735,13 @@ export async function requestGeminiTutorReply(params: {
 }): Promise<RequestGeminiTutorResult> {
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const fetchImpl = params.transport ?? fetch;
+
+  const effectiveUserKey = (
+    params.userApiKey !== undefined ? (params.userApiKey ?? '') : getStoredUserGeminiKey()
+  ).trim();
+  const transportMode: TutorTransportMode =
+    effectiveUserKey.length > 0 ? 'DIRECT_BYOK' : 'SERVER_PROXY';
+  const transportLabel = transportMode === 'DIRECT_BYOK' ? 'DIRECT BYOK' : 'SERVER PROXY';
 
   const requestedModel = (params.model || '').trim() || DEFAULT_TUTOR_MODEL;
   const activeModel = RETIRED_STORED_MODELS.has(requestedModel.toLowerCase())
@@ -1546,13 +1803,92 @@ export async function requestGeminiTutorReply(params: {
     hasUsage = true;
   };
 
+  const invokeLlmStep = async (
+    stepNum: number,
+    forceFinalText: boolean
+  ): Promise<{ payload: ParsedTutorApiPayload; durationMs: number; fallbackNote?: string }> => {
+    const llmT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    if (transportMode === 'DIRECT_BYOK') {
+      const systemInstruction = buildSystemInstructionWithContext({
+        telemetry: stepNum === 0 ? params.telemetry : compactAnchorTelemetry,
+        tradeMemory: stepNum === 0 ? params.tradeMemory ?? null : undefined,
+        step: stepNum,
+      });
+      const directRes = await callGeminiDirect({
+        apiKey: effectiveUserKey,
+        model: currentModel,
+        contents,
+        systemInstruction,
+        forceFinalText,
+        transport: fetchImpl,
+      });
+      const llmT1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      return {
+        payload: directRes.payload,
+        durationMs: Math.max(0, Math.round(llmT1 - llmT0)),
+        fallbackNote: directRes.fallbackNote,
+      };
+    }
+
+    // Server Proxy (`/api/tutor`) path — never sends client API keys
+    const requestBody: Record<string, unknown> =
+      stepNum === 0 && !forceFinalText
+        ? {
+            mode: 'chat',
+            step: stepNum,
+            forceFinalText: false,
+            prompt: trimmedPrompt,
+            model: currentModel,
+            telemetry: params.telemetry,
+            tradeMemory: params.tradeMemory ?? null,
+            history: trimmedHistory,
+            contents,
+          }
+        : {
+            mode: 'tool_result',
+            step: stepNum,
+            forceFinalText,
+            prompt: trimmedPrompt,
+            model: currentModel,
+            telemetry: compactAnchorTelemetry,
+            contents,
+            ...(lastModelParts ? { modelParts: lastModelParts } : {}),
+            ...(lastFunctionResponses ? { functionResponses: lastFunctionResponses } : {}),
+          };
+
+    const res = await fetchImpl('/api/tutor', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    const rawText = await res.text();
+    const llmT1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const payload = parseTutorApiPayload({
+      rawText,
+      status: res.status,
+      ok: res.ok,
+      contentType: res.headers.get('content-type'),
+      fallbackModel: currentModel,
+    });
+    return {
+      payload,
+      durationMs: Math.max(0, Math.round(llmT1 - llmT0)),
+    };
+  };
+
   const finalizeResult = (
     reply: string,
     resolvedModel: string,
     stepCount: number
   ): RequestGeminiTutorResult => {
+    const safeReply = sanitizeApiKeyFromText(reply, effectiveUserKey);
     const richAttachments = allRichAttachments.length > 0 ? allRichAttachments : undefined;
-    const claimAudit = verifyMentorClaims(reply, params.telemetry, richAttachments);
+    const claimAudit = verifyMentorClaims(safeReply, params.telemetry, richAttachments);
     trace.push({
       kind: 'claim_check',
       label: claimAudit.verified ? `VERIFIED — ${claimAudit.note}` : claimAudit.note,
@@ -1560,10 +1896,11 @@ export async function requestGeminiTutorReply(params: {
     });
     const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     return {
-      reply,
+      reply: safeReply,
       model: resolvedModel,
       requestedModel: activeModel,
       fallbackUsed: fallbackUsed || resolvedModel !== activeModel,
+      transportMode,
       executedTools,
       richAttachments,
       trace,
@@ -1586,55 +1923,20 @@ export async function requestGeminiTutorReply(params: {
 
   let step = 0;
   while (step < MAX_STEPS) {
-    // Full telemetry & tradeMemory are sent once on step 0; steps 2-4 send only a lean anchor to slash token overhead.
-    const requestBody: Record<string, unknown> =
-      step === 0
-        ? {
-            mode: 'chat',
-            step,
-            forceFinalText: false,
-            prompt: trimmedPrompt,
-            model: currentModel,
-            telemetry: params.telemetry,
-            tradeMemory: params.tradeMemory ?? null,
-            history: trimmedHistory,
-            contents,
-          }
-        : {
-            mode: 'tool_result',
-            step,
-            forceFinalText: false,
-            prompt: trimmedPrompt,
-            model: currentModel,
-            telemetry: compactAnchorTelemetry,
-            contents,
-            ...(lastModelParts ? { modelParts: lastModelParts } : {}),
-            ...(lastFunctionResponses ? { functionResponses: lastFunctionResponses } : {}),
-          };
+    const { payload, durationMs: llmMs, fallbackNote } = await invokeLlmStep(step, false);
 
-    const llmT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const res = await fetchImpl('/api/tutor', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    const rawText = await res.text();
-    const llmT1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const llmMs = Math.max(0, Math.round(llmT1 - llmT0));
-
-    const payload = parseTutorApiPayload({
-      rawText,
-      status: res.status,
-      ok: res.ok,
-      contentType: res.headers.get('content-type'),
-      fallbackModel: currentModel,
-    });
     if (payload.fallbackUsed || payload.model !== activeModel) {
       fallbackUsed = true;
+    }
+    if (fallbackNote) {
+      trace.push({
+        kind: 'llm',
+        step: step + 1,
+        toolName: payload.model,
+        label: `[${transportLabel}] Model fallback: ${sanitizeApiKeyFromText(fallbackNote, effectiveUserKey)}`,
+        durationMs: 0,
+        status: 'CHECK',
+      });
     }
     currentModel = payload.model;
     recordUsage(payload.usageMetadata);
@@ -1647,19 +1949,20 @@ export async function requestGeminiTutorReply(params: {
         kind: 'llm',
         step: step + 1,
         toolName: currentModel,
-        label: `Synthesized Socratic reply via ${currentModel} in ${llmMs}ms${tokNote}`,
+        label: `[${transportLabel}] Synthesized Socratic reply via ${currentModel} in ${llmMs}ms${tokNote}`,
         durationMs: llmMs,
         status: 'OK',
         ...(payload.usageMetadata
           ? {
               output: {
+                transportMode,
                 promptTokenCount: payload.usageMetadata.promptTokenCount,
                 candidatesTokenCount: payload.usageMetadata.candidatesTokenCount,
                 thoughtsTokenCount: payload.usageMetadata.thoughtsTokenCount,
                 totalTokenCount: payload.usageMetadata.totalTokenCount,
               },
             }
-          : {}),
+          : { output: { transportMode } }),
       });
       return finalizeResult(payload.reply, currentModel, step + 1);
     }
@@ -1727,7 +2030,10 @@ export async function requestGeminiTutorReply(params: {
         try {
           bundle = await params.onExecuteToolCalls([effectiveCall]);
         } catch (err: unknown) {
-          const errMsg = err instanceof Error ? err.message : 'Tool execution error.';
+          const errMsg = sanitizeApiKeyFromText(
+            err instanceof Error ? err.message : 'Tool execution error.',
+            effectiveUserKey
+          );
           bundle = {
             functionResponses: [
               {
@@ -1826,39 +2132,9 @@ export async function requestGeminiTutorReply(params: {
   }
 
   // Step cap reached (step === MAX_STEPS): force final text synthesis with tools disabled & lean anchor
-  const finalBody: Record<string, unknown> = {
-    mode: 'tool_result',
-    step: MAX_STEPS,
-    forceFinalText: true,
-    prompt: trimmedPrompt,
-    model: currentModel,
-    telemetry: compactAnchorTelemetry,
-    contents,
-    ...(lastModelParts ? { modelParts: lastModelParts } : {}),
-    ...(lastFunctionResponses ? { functionResponses: lastFunctionResponses } : {}),
-  };
-
   try {
-    const finalLlmT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const finalRes = await fetchImpl('/api/tutor', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(finalBody),
-    });
-    const finalRawText = await finalRes.text();
-    const finalLlmT1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const finalLlmMs = Math.max(0, Math.round(finalLlmT1 - finalLlmT0));
+    const { payload: finalPayload, durationMs: finalLlmMs } = await invokeLlmStep(MAX_STEPS, true);
 
-    const finalPayload = parseTutorApiPayload({
-      rawText: finalRawText,
-      status: finalRes.status,
-      ok: finalRes.ok,
-      contentType: finalRes.headers.get('content-type'),
-      fallbackModel: currentModel,
-    });
     if (finalPayload.fallbackUsed || finalPayload.model !== activeModel) {
       fallbackUsed = true;
     }
@@ -1872,9 +2148,10 @@ export async function requestGeminiTutorReply(params: {
         kind: 'llm',
         step: MAX_STEPS,
         toolName: currentModel,
-        label: `Step-cap final synthesis via ${currentModel} in ${finalLlmMs}ms${tokNote}`,
+        label: `[${transportLabel}] Step-cap final synthesis via ${currentModel} in ${finalLlmMs}ms${tokNote}`,
         durationMs: finalLlmMs,
         status: 'OK',
+        output: { transportMode },
       });
       return finalizeResult(finalPayload.reply, currentModel, MAX_STEPS);
     }

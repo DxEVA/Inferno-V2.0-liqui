@@ -113,6 +113,7 @@ test('exportWorkspaceSnapshot excludes API keys and records timestamp only when 
     eulerpool_api_token: 'secret-ep-token',
     finnhub_api_key: 'secret-fh-key',
     GEMINI_API_KEY: 'secret-gemini-key',
+    inferno_user_gemini_key: 'AIzaSyWorkspaceBackupExclusionTest12345',
   });
 
   const drySnap = exportWorkspaceSnapshot({ storage: store, recordTimestamp: false });
@@ -124,6 +125,8 @@ test('exportWorkspaceSnapshot excludes API keys and records timestamp only when 
   assert.equal(rawJson.includes('secret-ep-token'), false);
   assert.equal(rawJson.includes('secret-fh-key'), false);
   assert.equal(rawJson.includes('secret-gemini-key'), false);
+  assert.equal(rawJson.includes('AIzaSyWorkspaceBackupExclusionTest12345'), false);
+  assert.equal(rawJson.includes('inferno_user_gemini_key'), false);
 
   const recordedSnap = exportWorkspaceSnapshot({
     storage: store,

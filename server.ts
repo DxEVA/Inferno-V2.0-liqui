@@ -5,22 +5,19 @@ import { fileURLToPath } from 'node:url';
 import {
   FunctionCallingConfigMode,
   GoogleGenAI,
-  Type,
   type Content,
   type FunctionDeclaration,
   type Part,
 } from '@google/genai';
+import { extractGeminiResponseText } from './src/services/socraticTutorService';
 import {
+  buildDeskPromptText,
+  buildSystemInstructionWithContext,
   DEFAULT_TUTOR_MODEL,
-  extractGeminiResponseText,
-  formatTelemetryForMentorPrompt,
   SOCRATIC_SYSTEM_INSTRUCTION,
-  type TutorTelemetryContext,
-} from './src/services/socraticTutorService';
-import {
-  formatTradeMemoryForMentorPrompt,
-  type TradeMemoryContext,
-} from './src/services/tradeMemory';
+  TUTOR_TOOL_DECLARATIONS,
+  VALID_MODEL_PATTERN,
+} from './src/services/tutorPromptSpec';
 import {
   CRYPTO_RSS_FEEDS,
   NEWS_CACHE_TTL_MS,
@@ -40,237 +37,12 @@ const DEPRECATED_MODELS = new Set([
   'gemini-2.0-flash',
   'gemini-2.0-pro',
   'gemini-2.0-flash-thinking',
-  'gemini-2.5-flash',
 ]);
 
-const VALID_MODEL_PATTERN = /^[a-zA-Z0-9._-]{3,80}$/;
 const MAX_PROMPT_CHARS = 4000;
-const MAX_HISTORY_ITEM_CHARS = 1500;
 
-const TUTOR_CHART_TOOLS: FunctionDeclaration[] = [
-  {
-    name: 'mark_trendline',
-    description:
-      'Detects confirmed 5-bar fractal swing pivots on the live chart and plots a zero-body-violation trendline projected to the current candle.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        symbol: {
-          type: Type.STRING,
-          description:
-            'Optional Binance Spot USDT pair (e.g. AVAXUSDT, SOLUSDT). If different from the active chart, automatically switches Inferno Desk and hydrates candles before marking.',
-        },
-        direction: {
-          type: Type.STRING,
-          enum: ['DESCENDING', 'ASCENDING', 'AUTO'],
-          description:
-            'Trendline slope direction: DESCENDING for resistance highs, ASCENDING for support lows, or AUTO for the dominant structure.',
-        },
-        lookbackBars: {
-          type: Type.NUMBER,
-          description: 'Number of recent bars to scan for fractal pivots (default 180).',
-        },
-      },
-      required: ['direction'],
-    },
-  },
-  {
-    name: 'mark_support_resistance',
-    description:
-      'Clusters confirmed fractal swing highs and lows within 0.5 ATR(14) bands weighted by touch count and Volume Profile HVN confluence.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        symbol: {
-          type: Type.STRING,
-          description:
-            'Optional Binance Spot USDT pair (e.g. AVAXUSDT, SOLUSDT). If different from the active chart, automatically switches Inferno Desk and hydrates candles before marking.',
-        },
-        maxLevels: {
-          type: Type.NUMBER,
-          description: 'Maximum number of separated S/R zones to draw (default 4).',
-        },
-        lookbackBars: {
-          type: Type.NUMBER,
-          description: 'Number of recent bars to scan (default 240).',
-        },
-      },
-    },
-  },
-  {
-    name: 'mark_volume_profile',
-    description:
-      'Pins exact Volume Profile levels (POC, VAH, VAL, HVN, LVN) from the active local snapshot with % distance from live price.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        symbol: {
-          type: Type.STRING,
-          description:
-            'Optional Binance Spot USDT pair (e.g. AVAXUSDT, SOLUSDT). If different from the active chart, automatically switches Inferno Desk and hydrates candles before marking.',
-        },
-        scope: {
-          type: Type.STRING,
-          enum: ['1000B', 'VIEW'],
-          description: '1000B for full 1,000-candle structural profile or VIEW for the zoomed viewport.',
-        },
-        includeNodes: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.STRING,
-            enum: ['POC', 'VAH', 'VAL', 'HVN', 'LVN'],
-          },
-          description: 'Volume Profile nodes to pin on the chart.',
-        },
-      },
-      required: ['scope'],
-    },
-  },
-  {
-    name: 'mark_order_blocks',
-    description:
-      'Highlights the nearest institutional Order Blocks and active Gate 4 Fair Value Gap CE50 zone with live % distance.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        symbol: {
-          type: Type.STRING,
-          description:
-            'Optional Binance Spot USDT pair (e.g. AVAXUSDT, SOLUSDT). If different from the active chart, automatically switches Inferno Desk and hydrates candles before marking.',
-        },
-        side: {
-          type: Type.STRING,
-          enum: ['BULL', 'BEAR', 'BOTH'],
-          description: 'Filter by BULLISH demand, BEARISH supply, or BOTH.',
-        },
-        unmitigatedOnly: {
-          type: Type.BOOLEAN,
-          description: 'If true (default), only pin unmitigated order blocks.',
-        },
-        limit: {
-          type: Type.NUMBER,
-          description: 'Maximum number of order blocks to highlight (default 3).',
-        },
-      },
-      required: ['side'],
-    },
-  },
-  {
-    name: 'clear_annotations',
-    description: 'Removes AI-drawn chart annotations by category or clears all AI drawings.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        target: {
-          type: Type.STRING,
-          enum: ['ALL', 'TRENDLINE', 'SR', 'VP', 'OB'],
-          description: 'Category of AI annotations to clear.',
-        },
-      },
-      required: ['target'],
-    },
-  },
-  {
-    name: 'run_crane_strike_audit',
-    description:
-      'Runs the exact deterministic Inferno V2.0 Crane Strike 6-gate audit (Gate 0 macro liquidity + Gates 1-5 Hurst, Gann/OB/VP, Derivatives, Absorption/FVG, and Net R:R geometry) on the active pair or ANY requested Binance Spot USDT pair and timeframe.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        symbol: {
-          type: Type.STRING,
-          description: 'Optional Binance Spot USDT pair (e.g. BTCUSDT, SOLUSDT, SUIUSDT, PAXGUSDT). Defaults to the active desk symbol.',
-        },
-        interval: {
-          type: Type.STRING,
-          enum: ['1m', '5m', '15m', '1h', '4h'],
-          description: 'Optional execution timeframe. Defaults to the active desk interval.',
-        },
-      },
-    },
-  },
-  {
-    name: 'scan_crane_radar',
-    description:
-      'Scans the curated 10-asset institutional crypto roster (or a custom list of Binance USDT pairs) through the exact Crane Strike engine and ranks them by STRIKE > ARMED > STALKING > DORMANT and craneScore descending.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        symbols: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: 'Optional list of Binance USDT symbols to scan. Defaults to the 10-asset institutional crypto roster.',
-        },
-        interval: {
-          type: Type.STRING,
-          enum: ['15m', '1h', '4h'],
-          description: 'Execution timeframe for the multi-asset radar scan (default 15m).',
-        },
-      },
-    },
-  },
-  {
-    name: 'query_trade_memory',
-    description:
-      'Queries the trader’s local condition-ranked FIFO trade memory matcher for the nearest historical setups, win rate, average Net R, override loss rate, active Desk Rules, and recent post-mortems.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        symbol: {
-          type: Type.STRING,
-          description: 'Optional Binance USDT symbol filter (e.g. BTCUSDT, ETHUSDT). Omit to match across all symbols.',
-        },
-        overridesOnly: {
-          type: Type.BOOLEAN,
-          description: 'If true, restrict memory matching strictly to historical discretionary override trades.',
-        },
-      },
-    },
-  },
-  {
-    name: 'save_desk_lesson',
-    description:
-      'Saves a concise, falsifiable Desk Rule (strictly capped at 3 active rules, replacing oldest when full) and/or updates a specific closed trade’s post-mortem lesson (capped at 5 recent post-mortems).',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        rule: {
-          type: Type.STRING,
-          description: 'Concise 1-sentence operational Desk Rule distilled from closed-trade evidence.',
-        },
-        tradeId: {
-          type: Type.STRING,
-          description: 'Optional closed trade ID (e.g. TRD-...) whose post-mortem lesson should be saved or refined.',
-        },
-        postMortem: {
-          type: Type.STRING,
-          description: 'Concise 1-sentence post-mortem lesson for the specified tradeId.',
-        },
-      },
-    },
-  },
-  {
-    name: 'render_ledger_report',
-    description:
-      'Computes deterministic FIFO ledger attribution grouped by SECTOR, PLAYBOOK, SYMBOL, UTC_DAY, or UTC_WEEK and renders an inline diverging horizontal bar chart inside the Mentor stream.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        groupBy: {
-          type: Type.STRING,
-          enum: ['SECTOR', 'PLAYBOOK', 'SYMBOL', 'UTC_DAY', 'UTC_WEEK'],
-          description: 'Grouping dimension for closed FIFO trade attribution.',
-        },
-        metric: {
-          type: Type.STRING,
-          enum: ['NET_R', 'WIN_RATE', 'NET_PNL_USD'],
-          description: 'Primary ranking and bar metric (default NET_R).',
-        },
-      },
-      required: ['groupBy'],
-    },
-  },
-];
+const TUTOR_CHART_TOOLS: FunctionDeclaration[] =
+  TUTOR_TOOL_DECLARATIONS as unknown as FunctionDeclaration[];
 
 function getServerGeminiApiKey(): string | null {
   const raw = (process.env.GEMINI_API_KEY || process.env.API_KEY)?.trim();
@@ -287,112 +59,6 @@ function createGeminiClient(apiKey: string): GoogleGenAI {
       },
     },
   });
-}
-
-function buildDeskPromptText(params: {
-  prompt: string;
-  telemetry?: unknown;
-  tradeMemory?: unknown;
-  history?: unknown;
-}): string {
-  const historyLines = Array.isArray(params.history)
-    ? params.history
-        .slice(-6)
-        .filter(
-          (m): m is { role: 'user' | 'mentor'; text: string } =>
-            Boolean(m) &&
-            typeof m === 'object' &&
-            ((m as { role?: unknown }).role === 'user' ||
-              (m as { role?: unknown }).role === 'mentor') &&
-            typeof (m as { text?: unknown }).text === 'string'
-        )
-        .map((m) => {
-          const cleaned = m.text.trim().slice(0, MAX_HISTORY_ITEM_CHARS);
-          return `${m.role === 'mentor' ? 'Mentor' : 'Trader'}: ${cleaned}`;
-        })
-        .filter(Boolean)
-        .join('\n')
-    : '';
-
-  const telemetryBriefing =
-    params.telemetry &&
-    typeof params.telemetry === 'object' &&
-    'symbol' in params.telemetry &&
-    'activeLens' in params.telemetry
-      ? formatTelemetryForMentorPrompt(params.telemetry as TutorTelemetryContext)
-      : 'Live telemetry unavailable.';
-
-  const memoryBriefing =
-    params.tradeMemory &&
-    typeof params.tradeMemory === 'object' &&
-    'nearest20Stats' in params.tradeMemory
-      ? formatTradeMemoryForMentorPrompt(params.tradeMemory as TradeMemoryContext)
-      : '';
-
-  return [
-    'LIVE DESK TELEMETRY BRIEFING:',
-    telemetryBriefing,
-    memoryBriefing ? `\n${memoryBriefing}` : '',
-    historyLines ? `\nRECENT DIALOGUE:\n${historyLines}` : '',
-    `\nTRADER MESSAGE:\n${params.prompt}`,
-    '\nIf the trader asks to draw, mark, pin, highlight, or clear chart levels, invoke the matching chart tool(s). If the trader asks for a Crane Strike audit or multi-asset radar scan, invoke run_crane_strike_audit or scan_crane_radar. If the trader asks to chart or compare ledger performance by sector, playbook, override vs crane, symbol, or UTC rollup, invoke render_ledger_report. If the trader asks to reflect on trade history, post-mortems, or update Desk Rules, invoke query_trade_memory and/or save_desk_lesson. Otherwise respond in 2 to 3 terse, plain-English sentences using exact numbers from the briefing above (zero raw JSON keys, zero backticks, zero bullet lists) and end with ONE sharp Socratic question.',
-  ]
-    .filter(Boolean)
-    .join('\n');
-}
-
-function buildSystemInstructionWithContext(params: {
-  telemetry?: unknown;
-  tradeMemory?: unknown;
-  step?: number;
-}): string {
-  // Steps 2–4 (step >= 1): keep system instruction lean without re-injecting the full telemetry & memory blob
-  if (typeof params.step === 'number' && params.step >= 1) {
-    if (
-      params.telemetry &&
-      typeof params.telemetry === 'object' &&
-      'symbol' in params.telemetry
-    ) {
-      const t = params.telemetry as Partial<TutorTelemetryContext>;
-      const hurstTxt =
-        typeof t.hurstAsset === 'number' && Number.isFinite(t.hurstAsset)
-          ? `H=${t.hurstAsset.toFixed(3)}`
-          : 'H=n/a';
-      const priceTxt =
-        typeof t.livePrice === 'number' && Number.isFinite(t.livePrice)
-          ? `$${Number(t.livePrice.toFixed(2))}`
-          : '';
-      return `${SOCRATIC_SYSTEM_INSTRUCTION}\n\nACTIVE DESK ANCHOR: ${t.symbol ?? 'BTCUSDT'} ${t.interval ?? '15m'} ${priceTxt} (${hurstTxt}, ${t.craneState ?? 'SYNCED'}). Use the compact tool outputs already in the thread; do not re-call identical tools.`;
-    }
-    return SOCRATIC_SYSTEM_INSTRUCTION;
-  }
-
-  const telemetryBriefing =
-    params.telemetry &&
-    typeof params.telemetry === 'object' &&
-    'symbol' in params.telemetry &&
-    'activeLens' in params.telemetry
-      ? formatTelemetryForMentorPrompt(params.telemetry as TutorTelemetryContext)
-      : '';
-
-  const memoryBriefing =
-    params.tradeMemory &&
-    typeof params.tradeMemory === 'object' &&
-    'nearest20Stats' in params.tradeMemory
-      ? formatTradeMemoryForMentorPrompt(params.tradeMemory as TradeMemoryContext)
-      : '';
-
-  if (!telemetryBriefing && !memoryBriefing) {
-    return SOCRATIC_SYSTEM_INSTRUCTION;
-  }
-
-  return [
-    SOCRATIC_SYSTEM_INSTRUCTION,
-    telemetryBriefing ? `\nLIVE DESK TELEMETRY SNAPSHOT:\n${telemetryBriefing}` : '',
-    memoryBriefing ? `\n${memoryBriefing}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
 }
 
 function extractUsageSummary(response: {

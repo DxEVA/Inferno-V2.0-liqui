@@ -1811,6 +1811,7 @@ export async function runSuiteGDurabilityAndPwa(
 
   // Seed sensitive keys in sandbox storage to prove export never leaks them
   memStorage.setItem('GEMINI_API_KEY', 'sk-test-gemini-secret-0001');
+  memStorage.setItem('inferno_user_gemini_key', 'AIzaSyTestSuiteGFakeKey0123456789abcd');
   memStorage.setItem('EULERPOOL_API_KEY', 'ep-secret-9999');
   memStorage.setItem('liquidity_radar_finnhub_key_v1', 'fh-secret-8888');
   memStorage.setItem('liquidity_radar_eulerpool_token_v1', 'ep-local-7777');
@@ -1882,6 +1883,7 @@ export async function runSuiteGDurabilityAndPwa(
   const noSecretKeys =
     !containsSensitiveSecretKeys(serialized) &&
     !serialized.includes('sk-test-gemini-secret-0001') &&
+    !serialized.includes('AIzaSyTestSuiteGFakeKey0123456789abcd') &&
     !serialized.includes('ep-secret-9999') &&
     !serialized.includes('fh-secret-8888') &&
     !serialized.includes('ep-local-7777');

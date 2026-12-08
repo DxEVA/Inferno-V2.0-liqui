@@ -325,11 +325,13 @@ export function formatRelativeBackupTime(
 
 /**
  * Security guardrail check: verifies that serialized snapshot JSON contains
- * zero secret/API key identifiers (GEMINI_API_KEY, EULERPOOL_API_KEY, finnhubApiKey, etc.).
+ * zero secret/API key identifiers (GEMINI_API_KEY, inferno_user_gemini_key, EULERPOOL_API_KEY, finnhubApiKey, AIza tokens, etc.).
  */
 export function containsSensitiveSecretKeys(jsonText: string): boolean {
-  return /"(?:GEMINI_API_KEY|EULERPOOL_API_KEY|EULERPOOL_API_TOKEN|FINNHUB_API_KEY|apiKey|api_key|eulerpoolToken|finnhubApiKey|secretKey|accessToken)"/i.test(
-    jsonText
+  return (
+    /"(?:GEMINI_API_KEY|EULERPOOL_API_KEY|EULERPOOL_API_TOKEN|FINNHUB_API_KEY|inferno_user_gemini_key|userGeminiKey|userApiKey|apiKey|api_key|eulerpoolToken|finnhubApiKey|secretKey|accessToken)"/i.test(
+      jsonText
+    ) || /\bAIza[0-9A-Za-z_-]{20,}\b/.test(jsonText)
   );
 }
 

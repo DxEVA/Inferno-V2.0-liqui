@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  KeyRound,
   RotateCcw,
   X,
 } from 'lucide-react';
@@ -30,9 +31,11 @@ import {
   generateOfflineLedgerReportSocraticReply,
   generateOfflineSocraticReply,
   generateOfflineToolSocraticReply,
+  isRecoverableServerTutorError,
   isTutorTelemetrySynced,
   parseOfflineLedgerReportCommand,
   requestGeminiTutorReply,
+  sanitizeApiKeyFromText,
   verifyMentorClaims,
   type MentorClaimAudit,
   type TutorChatMessage,
@@ -41,6 +44,7 @@ import {
   type TutorToolCallItem,
   type TutorToolExecutionBundle,
   type TutorTraceEntry,
+  type TutorTransportMode,
   type TutorUsageSummary,
 } from '../services/socraticTutorService';
 import type { LedgerReportData } from '../services/paperJournal';
@@ -67,6 +71,8 @@ interface SocraticTutorDrawerProps {
   engineMode: 'GEMINI' | 'OFFLINE';
   onEngineModeChange: (mode: 'GEMINI' | 'OFFLINE', userInitiated?: boolean) => void;
   serverConfigured: boolean | null;
+  hasByokKey?: boolean;
+  onOpenByokSettings?: () => void;
   onExecuteChartTools?: (
     calls: TutorToolCallItem[]
   ) => Promise<TutorToolExecutionBundle> | TutorToolExecutionBundle;
@@ -442,6 +448,7 @@ const LedgerAttributionInlineCard: React.FC<{
 
 const TutorTraceBlock: React.FC<{
   trace: TutorTraceEntry[];
+  transportMode?: TutorTransportMode;
   stepCount?: number;
   toolCount: number;
   memoryHits: number;
@@ -452,6 +459,7 @@ const TutorTraceBlock: React.FC<{
   forceToggleVersion?: number;
 }> = ({
   trace,
+  transportMode,
   stepCount,
   toolCount,
   memoryHits,
@@ -479,11 +487,18 @@ const TutorTraceBlock: React.FC<{
         ? usage.promptTokens + usage.outputTokens
         : null;
   const verified = claimAudit ? claimAudit.verified : true;
+  const transportTag =
+    transportMode === 'DIRECT_BYOK'
+      ? 'DIRECT BYOK'
+      : transportMode === 'SERVER_PROXY'
+        ? 'SERVER PROXY'
+        : null;
 
   const handleCopyTrace = async (e: React.MouseEvent) => {
     e.stopPropagation();
     const payload = JSON.stringify(
       {
+        transportMode: transportMode ?? 'OFFLINE',
         steps,
         toolCount,
         memoryHits,
@@ -577,11 +592,26 @@ const TutorTraceBlock: React.FC<{
           className="num-tabular mt-1.5 max-h-[240px] overflow-y-auto rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2 font-mono text-[11px] leading-snug text-[var(--text-secondary)]"
         >
           <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--border-hairline)]/70 pb-1 text-[9.5px] text-[var(--text-muted)]">
-            <span>
-              REASONING SCRATCHPAD
-              {usage && usage.totalTokenCount > 0
-                ? ` · ${usage.promptTokenCount}in/${usage.candidatesTokenCount}out${usage.thoughtsTokenCount > 0 ? `/${usage.thoughtsTokenCount}thk` : ''}`
-                : ''}
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <span>REASONING SCRATCHPAD</span>
+              {transportTag && (
+                <span
+                  data-testid="tutor-trace-transport"
+                  className={`rounded-[var(--radius-chip)] border px-1 py-px text-[8.5px] font-semibold tracking-[0.04em] ${
+                    transportMode === 'DIRECT_BYOK'
+                      ? 'border-[var(--accent-inflow)]/45 bg-[var(--accent-inflow)]/10 text-[var(--accent-inflow)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)]'
+                  }`}
+                >
+                  {transportTag}
+                </span>
+              )}
+              {usage && usage.totalTokenCount > 0 && (
+                <span className="text-[var(--text-muted)]">
+                  {usage.promptTokenCount}in/{usage.candidatesTokenCount}out
+                  {usage.thoughtsTokenCount > 0 ? `/${usage.thoughtsTokenCount}thk` : ''}
+                </span>
+              )}
             </span>
             <button
               type="button"
@@ -681,6 +711,8 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
   engineMode,
   onEngineModeChange,
   serverConfigured,
+  hasByokKey = false,
+  onOpenByokSettings,
   onExecuteChartTools,
   onLoadSymbolOnDesk,
   onSpotlightChange,
@@ -994,7 +1026,11 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
     const priorHistory = messagesRef.current.map((m) => ({ role: m.role, text: m.text }));
     onMessagesChange((prev) => [...prev, userMsg]);
     setLoading(true);
-    setLoadingLabel(`Auditing telemetry & quant tools via ${activeModel}...`);
+    setLoadingLabel(
+      hasByokKey
+        ? `Calling Gemini directly (${activeModel})...`
+        : `Auditing telemetry & quant tools via ${activeModel}...`
+    );
 
     try {
       const res = await requestGeminiTutorReply({
@@ -1029,6 +1065,7 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
           role: 'mentor',
           text: res.reply,
           engine: 'GEMINI',
+          transportMode: res.transportMode,
           model: res.model,
           requestedModel: res.requestedModel,
           fallbackUsed: res.fallbackUsed,
@@ -1044,9 +1081,9 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
         },
       ]);
     } catch (err: unknown) {
-      const msg =
+      const rawMsg =
         err instanceof Error ? err.message : 'Gemini tutor request failed.';
-      setErrorBanner(msg);
+      setErrorBanner(sanitizeApiKeyFromText(rawMsg));
       setLastFailedPrompt(promptText);
     } finally {
       setLoading(false);
@@ -1199,14 +1236,33 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
             </button>
           </div>
 
-          <span
-            className="min-w-0 truncate font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]"
-            data-testid="tutor-telemetry-pulse"
-          >
-            {telemetry.activeLens === 'inferno-desk' || isSynced
-              ? `${telemetry.symbol} ${telemetry.interval}${telemetry.htfInterval ? `/${telemetry.htfInterval}` : ''} · ${hurstLabel} · ${verdictLabel}`
-              : `${telemetry.activeLens === 'crypto-flow' ? 'CRYPTO FLOW' : 'GLOBAL FLOW'} · ${telemetry.macroRegime.split('·')[0].trim()}`}
-          </span>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onOpenByokSettings?.()}
+              data-testid="tutor-transport-pill"
+              title={
+                hasByokKey
+                  ? 'Using your personal Gemini API key directly from this browser. Click to manage in Settings.'
+                  : 'Using shared server proxy (/api/tutor). Click to configure your own Gemini API key in Settings.'
+              }
+              className={`shrink-0 cursor-pointer rounded-[var(--radius-chip)] border px-1.5 py-0.5 font-mono text-[8.5px] font-semibold tracking-[0.05em] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] ${
+                hasByokKey
+                  ? 'border-[var(--accent-inflow)]/45 bg-[var(--accent-inflow)]/10 text-[var(--accent-inflow)] hover:border-[var(--accent-inflow)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:border-[var(--accent-macro)]/50 hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {hasByokKey ? 'BYOK DIRECT' : 'SERVER'}
+            </button>
+            <span
+              className="min-w-0 truncate font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]"
+              data-testid="tutor-telemetry-pulse"
+            >
+              {telemetry.activeLens === 'inferno-desk' || isSynced
+                ? `${telemetry.symbol} ${telemetry.interval}${telemetry.htfInterval ? `/${telemetry.htfInterval}` : ''} · ${hurstLabel} · ${verdictLabel}`
+                : `${telemetry.activeLens === 'crypto-flow' ? 'CRYPTO FLOW' : 'GLOBAL FLOW'} · ${telemetry.macroRegime.split('·')[0].trim()}`}
+            </span>
+          </div>
         </div>
 
         <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
@@ -1318,6 +1374,7 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
                           },
                         ]
                   }
+                  transportMode={m.transportMode}
                   stepCount={m.stepCount}
                   toolCount={m.executedTools?.length ?? 0}
                   memoryHits={m.memoryHits ?? 0}
@@ -1417,9 +1474,32 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
           <div
             role="alert"
             data-testid="tutor-error-banner"
-            className="border border-[var(--accent-outflow)]/40 bg-[var(--bg-surface)] p-3 text-[11px] text-[var(--text-primary)] break-words"
+            className="rounded-[var(--radius-control)] border border-[var(--accent-outflow)]/40 bg-[var(--bg-surface)] p-3 text-[11px] text-[var(--text-primary)] break-words"
           >
             <div className="text-[var(--accent-outflow)] break-words">{errorBanner}</div>
+
+            {!hasByokKey && isRecoverableServerTutorError(errorBanner) && onOpenByokSettings && (
+              <div
+                data-testid="tutor-byok-recovery-banner"
+                className="mt-2.5 rounded-[var(--radius-control)] border border-[var(--accent-macro)]/45 bg-[var(--bg-app)] p-2.5 text-[11px] text-[var(--text-secondary)]"
+              >
+                <div className="leading-snug text-[var(--text-primary)]">
+                  Server region blocked or busy — add your own free Gemini API key in Settings to connect directly from your browser
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="tutor-add-api-key-btn"
+                    onClick={() => onOpenByokSettings()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-control)] border border-[var(--accent-inflow)]/50 bg-[var(--accent-inflow)]/15 px-2.5 py-1 font-mono text-[10px] font-semibold text-[var(--accent-inflow)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-[var(--accent-inflow)]/25"
+                  >
+                    <KeyRound className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                    <span>Add My API Key</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {lastFailedPrompt && (
               <button
                 type="button"
@@ -1428,7 +1508,7 @@ export const SocraticTutorDrawer: React.FC<SocraticTutorDrawerProps> = ({
                   onEngineModeChange('OFFLINE', true);
                   void runOfflinePrompt(lastFailedPrompt, false);
                 }}
-                className="mt-2 cursor-pointer border border-[var(--accent-macro)]/50 bg-[var(--bg-app)] px-2.5 py-1 font-mono text-[10px] text-[var(--accent-macro)] transition-colors hover:bg-[var(--bg-elevated)]"
+                className="mt-2 cursor-pointer rounded-[var(--radius-control)] border border-[var(--accent-macro)]/50 bg-[var(--bg-app)] px-2.5 py-1 font-mono text-[10px] text-[var(--accent-macro)] transition-colors hover:bg-[var(--bg-elevated)]"
               >
                 Run Offline Quant Audit Instead
               </button>

@@ -135,7 +135,9 @@ import {
   buildTutorTelemetryContext,
   fetchTutorServerStatus,
   getStoredTutorModel,
+  getStoredUserGeminiKey,
   saveTutorModel,
+  saveUserGeminiKey,
   type TutorChatMessage,
   type TutorRichAttachment,
   type TutorToolCallItem,
@@ -221,6 +223,7 @@ export default function App() {
   const [selectedAnchor, setSelectedAnchor] = useState<PillarId | null>(null);
   const [activeTab, setActiveTab] = useState<TelemetryTabId>('btc-gold-cvd');
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'byok' | null>(null);
   const [surgeEnabled, setSurgeEnabled] = useState<boolean>(false);
   const [trailContrast, setTrailContrast] = useState<TrailContrast>('standard');
 
@@ -307,6 +310,7 @@ export default function App() {
 
   const [lastBacktest, setLastBacktest] = useState<BacktestRunResult | null>(null);
   const [tutorModel, setTutorModel] = useState<string>(() => getStoredTutorModel());
+  const [userGeminiKey, setUserGeminiKey] = useState<string>(() => getStoredUserGeminiKey());
   const [tutorMessages, setTutorMessages] = useState<TutorChatMessage[]>([]);
   const [tutorEngineMode, setTutorEngineMode] = useState<'GEMINI' | 'OFFLINE'>('GEMINI');
   const [tutorServerConfigured, setTutorServerConfigured] = useState<boolean | null>(null);
@@ -338,7 +342,8 @@ export default function App() {
       if (!active) return;
       setTutorServerConfigured(status.configured);
       if (!userToggledTutorModeRef.current) {
-        setTutorEngineMode(status.configured ? 'GEMINI' : 'OFFLINE');
+        const hasLocalByok = getStoredUserGeminiKey().length > 0;
+        setTutorEngineMode(status.configured || hasLocalByok ? 'GEMINI' : 'OFFLINE');
       }
     });
     return () => {
@@ -1821,6 +1826,19 @@ export default function App() {
     setTutorModel(saved);
   };
 
+  const handleSaveUserGeminiKey = (nextKey: string) => {
+    const saved = saveUserGeminiKey(nextKey);
+    setUserGeminiKey(saved);
+    if (saved.length > 0) {
+      setTutorEngineMode('GEMINI');
+    }
+  };
+
+  const handleOpenByokSettings = () => {
+    setSettingsFocusSection('byok');
+    setSettingsOpen(true);
+  };
+
   const handleSaveFinnhubApiKey = (nextKey: string) => {
     const saved = saveFinnhubApiKey(nextKey);
     setFinnhubApiKey(saved);
@@ -2083,6 +2101,8 @@ export default function App() {
                   engineMode={tutorEngineMode}
                   onEngineModeChange={handleTutorEngineModeChange}
                   serverConfigured={tutorServerConfigured}
+                  hasByokKey={userGeminiKey.length > 0}
+                  onOpenByokSettings={handleOpenByokSettings}
                   onExecuteChartTools={handleExecuteChartTools}
                   onLoadSymbolOnDesk={handleLoadSymbolFromTutor}
                   onSpotlightChange={setSpotlightLayer}
@@ -2108,6 +2128,8 @@ export default function App() {
           engineMode={tutorEngineMode}
           onEngineModeChange={handleTutorEngineModeChange}
           serverConfigured={tutorServerConfigured}
+          hasByokKey={userGeminiKey.length > 0}
+          onOpenByokSettings={handleOpenByokSettings}
           onExecuteChartTools={handleExecuteChartTools}
           onLoadSymbolOnDesk={handleLoadSymbolFromTutor}
           onSpotlightChange={setSpotlightLayer}
@@ -2117,7 +2139,10 @@ export default function App() {
       {/* Settings Modal */}
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsFocusSection(null);
+        }}
         surgeEnabled={surgeEnabled}
         onToggleSurge={() => setSurgeEnabled((prev) => !prev)}
         onTestWhaleBurst={handleTestWhaleBurst}
@@ -2136,6 +2161,10 @@ export default function App() {
         onResetPaperJournal={handleResetPaperJournal}
         tutorModel={tutorModel}
         onSaveTutorModel={handleSaveTutorModel}
+        userGeminiKey={userGeminiKey}
+        onSaveUserGeminiKey={handleSaveUserGeminiKey}
+        focusSection={settingsFocusSection}
+        onFocusSectionConsumed={() => setSettingsFocusSection(null)}
         onResetBaseline={handleResetBaseline}
         onRunSystemAudit={handleRunSystemAudit}
       />
