@@ -4,6 +4,11 @@ import {
   THEME_STORAGE_KEY,
   type ThemeMode,
 } from '../theme/palettes';
+import {
+  WORKSPACE_RESTORED_EVENT,
+  type WorkspaceBackupSnapshot,
+  type WorkspaceRestoreMode,
+} from '../services/workspaceBackup';
 
 interface ThemeContextValue {
   theme: ThemeMode;
@@ -30,6 +35,11 @@ function readInitialTheme(): ThemeMode {
   }
 }
 
+const THEME_COLOR_HEX: Record<ThemeMode, string> = {
+  dark: '#090A0D',
+  light: '#F8F9FB',
+};
+
 export function applyThemeToDocument(theme: ThemeMode): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
@@ -40,6 +50,11 @@ export function applyThemeToDocument(theme: ThemeMode): void {
     root.classList.remove('dark');
   }
   root.style.colorScheme = theme;
+
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute('content', THEME_COLOR_HEX[theme]);
+  }
 }
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -53,6 +68,23 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       // Ignore storage quota / privacy mode errors
     }
   }, [theme]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onWorkspaceRestored = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ mode: WorkspaceRestoreMode; snapshot: WorkspaceBackupSnapshot }>
+      ).detail;
+      if (detail?.mode === 'replace' && detail.snapshot?.preferences?.theme) {
+        const nextTheme = detail.snapshot.preferences.theme;
+        if (nextTheme === 'dark' || nextTheme === 'light') {
+          setThemeState(nextTheme);
+        }
+      }
+    };
+    window.addEventListener(WORKSPACE_RESTORED_EVENT, onWorkspaceRestored);
+    return () => window.removeEventListener(WORKSPACE_RESTORED_EVENT, onWorkspaceRestored);
+  }, []);
 
   const setTheme = useCallback((next: ThemeMode) => {
     setThemeState(next);

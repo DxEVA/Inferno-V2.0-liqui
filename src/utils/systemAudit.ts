@@ -47,8 +47,18 @@ import {
 import {
   createEmptyTradeMemoryState,
   queryTradeMemory,
+  TRADE_MEMORY_STORAGE_KEY,
   type TradeConditionSnapshot,
 } from '../services/tradeMemory';
+import {
+  containsSensitiveSecretKeys,
+  exportWorkspaceSnapshot,
+  mergeWorkspaceSnapshots,
+  parseAndValidateBackup,
+  WORKSPACE_BACKUP_SCHEMA_VERSION,
+  type StorageLike,
+} from '../services/workspaceBackup';
+import { PAPER_JOURNAL_STORAGE_KEY } from '../services/paperJournal';
 import type {
   OfficialMacroSnapshot,
   Tier1LiveSnapshot,
@@ -174,6 +184,12 @@ export interface SuiteFReport {
   checks: AuditCheckResult[];
 }
 
+export interface SuiteGReport {
+  status: AuditStatus;
+  sandboxMutatedLocalStorage: boolean;
+  checks: AuditCheckResult[];
+}
+
 export interface SystemAuditReport {
   status: AuditStatus;
   timestamp: string;
@@ -186,6 +202,7 @@ export interface SystemAuditReport {
     suiteD_geometryAndLayout: SuiteDReport;
     suiteE_memoryAndAgent: SuiteEReport;
     suiteF_attributionEmCatalysts: SuiteFReport;
+    suiteG_durabilityAndPwa: SuiteGReport;
   };
 }
 
@@ -1772,7 +1789,233 @@ export async function runSuiteFAttributionEmCatalysts(
 }
 
 /**
- * Orchestrates all 6 non-destructive system diagnostic suites and returns a structured JSON report.
+ * Suite G — Workspace Durability (Backup/Restore/Merge + Secret Exclusion) & PWA Asset Checks.
+ * Runs strictly in an in-memory StorageLike sandbox so real user localStorage is never mutated.
+ */
+export async function runSuiteGDurabilityAndPwa(
+  customFetch?: typeof fetch
+): Promise<SuiteGReport> {
+  const checks: AuditCheckResult[] = [];
+
+  // 1. Backup Round-Trip, Security Exclusion & Idempotent Merge Check (pure in-memory sandbox)
+  const memMap = new Map<string, string>();
+  const memStorage: StorageLike = {
+    getItem: (k) => memMap.get(k) ?? null,
+    setItem: (k, v) => {
+      memMap.set(k, v);
+    },
+    removeItem: (k) => {
+      memMap.delete(k);
+    },
+  };
+
+  // Seed sensitive keys in sandbox storage to prove export never leaks them
+  memStorage.setItem('GEMINI_API_KEY', 'sk-test-gemini-secret-0001');
+  memStorage.setItem('EULERPOOL_API_KEY', 'ep-secret-9999');
+  memStorage.setItem('liquidity_radar_finnhub_key_v1', 'fh-secret-8888');
+  memStorage.setItem('liquidity_radar_eulerpool_token_v1', 'ep-local-7777');
+
+  const baseJournal = createInitialPaperJournalState(50_000);
+  const seedAudit: GateAuditSnapshot = {
+    capturedAt: 1_700_000_000_000,
+    symbol: 'BTCUSDT',
+    interval: '15m',
+    direction: 'LONG',
+    macroRegimeLabel: 'Stage 2 · Liquidity Expansion',
+    assetZScore: 1.2,
+    hurstAsset: 0.64,
+    hurstRegime: 'PERSISTENT_TREND',
+    nearestObDistPct: 0.25,
+    vpPoc: 67_500,
+    vpVah: 69_000,
+    vpVal: 66_000,
+    gannConfluence: null,
+    fundingRate: 0.0001,
+    cvd1sUsd: 12_000,
+    rrRatio: 3.1,
+    verdict: 'EXECUTE',
+    vetoedByGate: null,
+    gates: [],
+  };
+  const openRes = executeFifoPaperOrder(baseJournal, {
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    qty: 0.5,
+    orderType: 'MARKET_TAKER',
+    referencePrice: 68_000,
+    orderBook: null,
+    stopLoss: 66_800,
+    takeProfit: 71_600,
+    executionClass: 'DISCIPLINED',
+    auditSnapshot: seedAudit,
+    timestamp: 1_700_000_001_000,
+  });
+  const closeRes = executeFifoPaperOrder(openRes.nextState, {
+    symbol: 'BTCUSDT',
+    side: 'SHORT',
+    qty: 0.25,
+    orderType: 'MARKET_TAKER',
+    referencePrice: 70_000,
+    orderBook: null,
+    stopLoss: null,
+    takeProfit: null,
+    executionClass: 'DISCIPLINED',
+    auditSnapshot: seedAudit,
+    timestamp: 1_700_000_002_000,
+  });
+
+  const seededMemory = createEmptyTradeMemoryState();
+  seededMemory.activeRules.push({
+    id: 'rule-suite-g-1',
+    text: 'Never chase breakout longs when Gate 1 Hurst is below 0.50.',
+    createdAt: 1_700_000_003_000,
+  });
+
+  memStorage.setItem(PAPER_JOURNAL_STORAGE_KEY, JSON.stringify(closeRes.nextState));
+  memStorage.setItem(TRADE_MEMORY_STORAGE_KEY, JSON.stringify(seededMemory));
+
+  const exported = exportWorkspaceSnapshot({ storage: memStorage, recordTimestamp: false });
+  const serialized = JSON.stringify(exported);
+  const parsed = parseAndValidateBackup(serialized);
+
+  // Verify zero secret leakage
+  const noSecretKeys =
+    !containsSensitiveSecretKeys(serialized) &&
+    !serialized.includes('sk-test-gemini-secret-0001') &&
+    !serialized.includes('ep-secret-9999') &&
+    !serialized.includes('fh-secret-8888') &&
+    !serialized.includes('ep-local-7777');
+
+  // Verify idempotent repeated Merge (merging same snapshot twice yields zero duplicate IDs or PnL drift)
+  const mergedOnce = parsed.ok
+    ? mergeWorkspaceSnapshots(exported, parsed.snapshot)
+    : null;
+  const mergedTwice =
+    parsed.ok && mergedOnce
+      ? mergeWorkspaceSnapshots(mergedOnce, parsed.snapshot)
+      : null;
+
+  const uniqueClosedIds = new Set(mergedTwice?.paperJournal.closedTrades.map((t) => t.id) ?? []);
+  const uniqueOpenLotIds = new Set(mergedTwice?.paperJournal.openLots.map((l) => l.id) ?? []);
+  const idempotentMergeOk =
+    mergedOnce !== null &&
+    mergedTwice !== null &&
+    mergedTwice.paperJournal.closedTrades.length === exported.paperJournal.closedTrades.length &&
+    uniqueClosedIds.size === mergedTwice.paperJournal.closedTrades.length &&
+    mergedTwice.paperJournal.openLots.length === exported.paperJournal.openLots.length &&
+    uniqueOpenLotIds.size === mergedTwice.paperJournal.openLots.length &&
+    Math.abs(
+      mergedTwice.paperJournal.realizedPnlUsd - exported.paperJournal.realizedPnlUsd
+    ) < 1e-6 &&
+    mergedTwice.tradeMemory.activeRules.length === exported.tradeMemory.activeRules.length;
+
+  const backupOk =
+    exported.schemaVersion === WORKSPACE_BACKUP_SCHEMA_VERSION &&
+    noSecretKeys &&
+    parsed.ok &&
+    idempotentMergeOk;
+
+  checks.push({
+    name: 'backupRoundTripAndSecurity',
+    passed: backupOk,
+    details: {
+      schemaVersion: exported.schemaVersion,
+      noSecretKeys,
+      validationPassed: parsed.ok,
+      idempotentMergeOk,
+      openLotsCount: mergedTwice?.paperJournal.openLots.length ?? 0,
+      closedTradesCount: mergedTwice?.paperJournal.closedTrades.length ?? 0,
+      rulesCount: mergedTwice?.tradeMemory.activeRules.length ?? 0,
+    },
+  });
+
+  // 2. PWA Asset Check (/manifest.webmanifest + /icons/icon-192.png HTTP 200 & non-HTML headers)
+  const fetchFn = customFetch ?? (typeof fetch !== 'undefined' ? fetch : null);
+  let pwaAssetsOk = false;
+  let pwaDetails: Record<string, unknown> = {
+    manifestStatus: null,
+    manifestDisplay: null,
+    manifestIconCount: 0,
+    icon192Status: null,
+    icon192ContentType: null,
+  };
+
+  if (fetchFn && (typeof window !== 'undefined' || Boolean(customFetch))) {
+    try {
+      const [manifestRes, iconRes] = await Promise.all([
+        fetchFn('/manifest.webmanifest', { cache: 'no-store' }),
+        fetchFn('/icons/icon-192.png', { cache: 'no-store' }),
+      ]);
+
+      const manifestCt = manifestRes.headers.get('content-type') ?? '';
+      const iconCt = iconRes.headers.get('content-type') ?? '';
+      let manifestDisplay: string | null = null;
+      let manifestIconCount = 0;
+      let manifestValidJson = false;
+
+      if (manifestRes.ok && !manifestCt.includes('text/html')) {
+        try {
+          const m = (await manifestRes.json()) as {
+            display?: string;
+            icons?: unknown[];
+            start_url?: string;
+          };
+          manifestValidJson = Boolean(m && typeof m === 'object');
+          manifestDisplay = typeof m.display === 'string' ? m.display : null;
+          manifestIconCount = Array.isArray(m.icons) ? m.icons.length : 0;
+        } catch {
+          manifestValidJson = false;
+        }
+      }
+
+      const iconIsPng = iconRes.ok && iconCt.toLowerCase().includes('image/png');
+      pwaAssetsOk =
+        manifestRes.ok &&
+        manifestValidJson &&
+        manifestDisplay === 'standalone' &&
+        manifestIconCount >= 3 &&
+        iconIsPng;
+
+      pwaDetails = {
+        manifestStatus: manifestRes.status,
+        manifestContentType: manifestCt,
+        manifestDisplay,
+        manifestIconCount,
+        icon192Status: iconRes.status,
+        icon192ContentType: iconCt,
+      };
+    } catch (err: unknown) {
+      pwaDetails = {
+        ...pwaDetails,
+        error: err instanceof Error ? err.message : 'PWA asset fetch failed',
+      };
+    }
+  } else {
+    pwaAssetsOk = true;
+    pwaDetails = {
+      ...pwaDetails,
+      skippedInNodeSandbox: true,
+    };
+  }
+
+  checks.push({
+    name: 'pwaAssetsCheck',
+    passed: pwaAssetsOk,
+    details: pwaDetails,
+  });
+
+  const status: AuditStatus =
+    backupOk && pwaAssetsOk ? 'PASS' : backupOk ? 'WARN' : 'FAIL';
+
+  return {
+    status,
+    sandboxMutatedLocalStorage: false,
+    checks,
+  };
+}
+
+/**
+ * Orchestrates all 7 non-destructive system diagnostic suites and returns a structured JSON report.
  */
 export async function runFullSystemAudit(
   ctx: SystemAuditRuntimeContext
@@ -1788,6 +2031,7 @@ export async function runFullSystemAudit(
   );
   const suiteE = await runSuiteEMemoryAndAgentGuardrails();
   const suiteF = await runSuiteFAttributionEmCatalysts();
+  const suiteG = await runSuiteGDurabilityAndPwa();
 
   const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const statuses: AuditStatus[] = [
@@ -1797,6 +2041,7 @@ export async function runFullSystemAudit(
     suiteD.status,
     suiteE.status,
     suiteF.status,
+    suiteG.status,
   ];
   const overallStatus: AuditStatus = statuses.includes('FAIL')
     ? 'FAIL'
@@ -1816,6 +2061,7 @@ export async function runFullSystemAudit(
       suiteD_geometryAndLayout: suiteD,
       suiteE_memoryAndAgent: suiteE,
       suiteF_attributionEmCatalysts: suiteF,
+      suiteG_durabilityAndPwa: suiteG,
     },
   };
 }

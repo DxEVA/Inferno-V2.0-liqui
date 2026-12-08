@@ -5,6 +5,7 @@ import {
   runSuiteAInfernoCoreMath,
   runSuiteBFifoPaperJournal,
   runSuiteDChartGeometryAndLayout,
+  runSuiteGDurabilityAndPwa,
 } from './systemAudit';
 
 test('Suite A verifies untouched infernoCore.ts math determinism across Gann, ATR, Gate 1, Gate 4, and CraneStrike', () => {
@@ -78,4 +79,42 @@ test('CryptoSectorFlowEngine seeds 5 inflow and 5 outflow Fastest Movers immedia
   assert.equal(snap.fastestInflows.length, 5);
   assert.equal(snap.fastestOutflows.length, 5);
   assert.equal(snap.fastestInflows[0].symbol, 'BTCUSDT');
+});
+
+test('Suite G verifies backup round-trip, secret exclusion, idempotent merge, and PWA asset headers', async () => {
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('manifest.webmanifest')) {
+      return new Response(
+        JSON.stringify({
+          display: 'standalone',
+          start_url: '/',
+          icons: [{ src: '/icons/icon-192.png' }, { src: '/icons/icon-512.png' }, { src: '/icons/icon-maskable-512.png' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/manifest+json' } }
+      );
+    }
+    return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+      status: 200,
+      headers: { 'content-type': 'image/png' },
+    });
+  }) as typeof fetch;
+
+  const report = await runSuiteGDurabilityAndPwa(mockFetch);
+  assert.equal(report.status, 'PASS');
+  assert.equal(report.sandboxMutatedLocalStorage, false);
+  assert.equal(report.checks.length, 2);
+  assert.equal(report.checks[0].passed, true);
+  assert.equal(report.checks[1].passed, true);
+
+  // Verify HTML fallback on icon/manifest is detected as non-PASS
+  const htmlFallbackFetch = (async () =>
+    new Response('<!doctype html><html></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    })) as typeof fetch;
+  const degraded = await runSuiteGDurabilityAndPwa(htmlFallbackFetch);
+  assert.equal(degraded.status, 'WARN');
+  assert.equal(degraded.checks[0].passed, true);
+  assert.equal(degraded.checks[1].passed, false);
 });

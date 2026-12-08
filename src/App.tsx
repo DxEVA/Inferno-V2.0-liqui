@@ -159,6 +159,13 @@ import {
   type TradeMemoryContext,
   type TradeMemoryQueryFilter,
 } from './services/tradeMemory';
+import {
+  readWorkspacePreferences,
+  saveWorkspacePreferences,
+  WORKSPACE_RESTORED_EVENT,
+  type WorkspaceBackupSnapshot,
+  type WorkspaceRestoreMode,
+} from './services/workspaceBackup';
 import type { PillarId, TelemetryTabId, Timeframe, TrailContrast } from './types/liquidity';
 import {
   getWhaleThresholdForPillar,
@@ -241,8 +248,12 @@ export default function App() {
 
   // Lens 2 (Inferno Desk) state — stays hydrated once opened even when switching back to GLOBAL FLOW
   const [infernoHydrated, setInfernoHydrated] = useState<boolean>(false);
-  const [infernoSymbol, setInfernoSymbol] = useState<InfernoSymbol>('BTCUSDT');
-  const [infernoInterval, setInfernoInterval] = useState<InfernoInterval>('15m');
+  const [infernoSymbol, setInfernoSymbol] = useState<InfernoSymbol>(
+    () => readWorkspacePreferences().activeSymbol
+  );
+  const [infernoInterval, setInfernoInterval] = useState<InfernoInterval>(
+    () => readWorkspacePreferences().activeInterval
+  );
   const [infernoDirection, setInfernoDirection] = useState<TradeDirection>('LONG');
   const [infernoCandles, setInfernoCandles] = useState<Candle[]>([]);
   const [infernoHtfCandles, setInfernoHtfCandles] = useState<Candle[]>([]);
@@ -352,6 +363,38 @@ export default function App() {
   useEffect(() => {
     saveTradeMemoryState(tradeMemoryState);
   }, [tradeMemoryState]);
+
+  // Persist non-sensitive workspace preferences (active symbol, interval, default risk %)
+  useEffect(() => {
+    saveWorkspacePreferences({
+      activeSymbol: infernoSymbol,
+      activeInterval: infernoInterval,
+      defaultRiskPct: journalState.config.defaultRiskPct,
+    });
+  }, [infernoSymbol, infernoInterval, journalState.config.defaultRiskPct]);
+
+  // Rehydrate live React state after a Workspace JSON Merge/Replace restore without interrupting WebSockets
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onWorkspaceRestored = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ mode: WorkspaceRestoreMode; snapshot: WorkspaceBackupSnapshot }>
+      ).detail;
+      if (!detail?.snapshot) return;
+      const restoredJournal = detail.snapshot.paperJournal;
+      const restoredMemory = detail.snapshot.tradeMemory;
+      seenClosedTradeIdsRef.current = new Set(restoredJournal.closedTrades.map((t) => t.id));
+      tradeMemoryStateRef.current = restoredMemory;
+      setJournalState(restoredJournal);
+      setTradeMemoryState(restoredMemory);
+      if (detail.mode === 'replace' && detail.snapshot.preferences) {
+        setInfernoSymbol(detail.snapshot.preferences.activeSymbol);
+        setInfernoInterval(detail.snapshot.preferences.activeInterval);
+      }
+    };
+    window.addEventListener(WORKSPACE_RESTORED_EVENT, onWorkspaceRestored);
+    return () => window.removeEventListener(WORKSPACE_RESTORED_EVENT, onWorkspaceRestored);
+  }, []);
 
   // Auto-generate deterministic baseline post-mortems whenever new FIFO trades close
   useEffect(() => {

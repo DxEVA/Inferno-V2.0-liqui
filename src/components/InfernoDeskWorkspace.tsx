@@ -48,6 +48,13 @@ import type {
   TrailingStopMode,
 } from '../services/paperJournal';
 import type { DeskRuleItem } from '../services/tradeMemory';
+import {
+  readWorkspacePreferences,
+  saveWorkspacePreferences,
+  WORKSPACE_RESTORED_EVENT,
+  type WorkspaceBackupSnapshot,
+  type WorkspaceRestoreMode,
+} from '../services/workspaceBackup';
 
 interface InfernoDeskWorkspaceProps {
   symbol: InfernoSymbol;
@@ -247,13 +254,28 @@ export const InfernoDeskWorkspace: React.FC<InfernoDeskWorkspaceProps> = ({
   tutorSlot,
 }) => {
   const lastPriceFlash = useTickFlash(currentPrice);
-  const [overlays, setOverlays] = useState<InfernoOverlayVisibility>({
-    orderBlocks: true,
-    volumeProfile: true,
-    gannSq9: true,
-    expectedMove: false,
-  });
+  const [overlays, setOverlays] = useState<InfernoOverlayVisibility>(() => ({
+    ...readWorkspacePreferences().overlays,
+  }));
   const [volumeProfileScope, setVolumeProfileScope] = useState<VolumeProfileScope>('1000B');
+
+  useEffect(() => {
+    saveWorkspacePreferences({ overlays });
+  }, [overlays]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onWorkspaceRestored = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ mode: WorkspaceRestoreMode; snapshot: WorkspaceBackupSnapshot }>
+      ).detail;
+      if (detail?.mode === 'replace' && detail.snapshot?.preferences?.overlays) {
+        setOverlays({ ...detail.snapshot.preferences.overlays });
+      }
+    };
+    window.addEventListener(WORKSPACE_RESTORED_EVENT, onWorkspaceRestored);
+    return () => window.removeEventListener(WORKSPACE_RESTORED_EVENT, onWorkspaceRestored);
+  }, []);
   const [selectedGateIndex, setSelectedGateIndex] = useState<number | null>(null);
   const [showRawJson, setShowRawJson] = useState<boolean>(false);
   const [g5PreviewHovered, setG5PreviewHovered] = useState<boolean>(false);

@@ -1,7 +1,32 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Copy, Moon, Play, Sun, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  ClipboardPaste,
+  Copy,
+  Download,
+  Moon,
+  Play,
+  ShieldCheck,
+  Smartphone,
+  Sun,
+  Upload,
+  X,
+} from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
+import { usePwaInstall } from '../hooks/usePwaInstall';
 import type { FinnhubStatusSnapshot } from '../services/finnhubStream';
+import {
+  applyWorkspaceBackup,
+  downloadWorkspaceBackupFile,
+  exportWorkspaceSnapshot,
+  formatRelativeBackupTime,
+  getLastBackupTimestamp,
+  parseAndValidateBackup,
+  type WorkspaceBackupSnapshot,
+  type WorkspaceBackupSummary,
+  type WorkspaceRestoreMode,
+} from '../services/workspaceBackup';
 import type { TrailContrast } from '../types/liquidity';
 import type { WhaleThresholds } from '../types/market';
 import type { AuditStatus, SystemAuditReport } from '../utils/systemAudit';
@@ -81,6 +106,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRunSystemAudit,
 }) => {
   const { theme, setTheme } = useTheme();
+  const { isInstallable, isInstalled, isIOS, promptInstall } = usePwaInstall();
   const [tokenDraft, setTokenDraft] = useState<string>(eulerpoolToken);
   const [finnhubDraft, setFinnhubDraft] = useState<string>(finnhubApiKey);
   const [equityDraft, setEquityDraft] = useState<string>(String(paperEquityUsd));
@@ -93,6 +119,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [auditReport, setAuditReport] = useState<SystemAuditReport | null>(null);
   const [auditCopied, setAuditCopied] = useState<boolean>(false);
 
+  // Workspace Backup / Restore / Merge & PWA Install state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [lastBackupAt, setLastBackupAt] = useState<string | null>(() => getLastBackupTimestamp());
+  const [backupCopied, setBackupCopied] = useState<boolean>(false);
+  const [pasteOpen, setPasteOpen] = useState<boolean>(false);
+  const [pasteDraft, setPasteDraft] = useState<string>('');
+  const [pendingRestore, setPendingRestore] = useState<{
+    snapshot: WorkspaceBackupSnapshot;
+    summary: WorkspaceBackupSummary;
+    sourceLabel: string;
+  } | null>(null);
+  const [restoreMode, setRestoreMode] = useState<WorkspaceRestoreMode>('merge');
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [installPromptBusy, setInstallPromptBusy] = useState<boolean>(false);
+
   useEffect(() => {
     setTokenDraft(eulerpoolToken);
     setFinnhubDraft(finnhubApiKey);
@@ -102,6 +144,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setGoldThreshDraft(String(whaleThresholds.gold));
     setEqThreshDraft(String(whaleThresholds.equitiesBonds));
     setIndThreshDraft(String(whaleThresholds.indMetals));
+    if (open) {
+      setLastBackupAt(getLastBackupTimestamp());
+      setBackupError(null);
+    }
   }, [
     eulerpoolToken,
     finnhubApiKey,
@@ -171,26 +217,125 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleCopyAuditJson = async () => {
-    if (!auditReport) return;
-    const text = JSON.stringify(auditReport, null, 2);
+  const copyTextWithFallback = async (text: string): Promise<boolean> => {
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
+        return true;
       }
+    } catch {
+      // Fall back to execCommand when Clipboard API is blocked (e.g. iframe sandbox)
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return copied;
+    } catch {
+      return false;
+    }
+  };
+
+  const formatPlural = (count: number, singular: string, plural: string): string =>
+    `${count} ${count === 1 ? singular : plural}`;
+
+  const handleCopyAuditJson = async () => {
+    if (!auditReport) return;
+    const text = JSON.stringify(auditReport, null, 2);
+    const ok = await copyTextWithFallback(text);
+    if (ok) {
       setAuditCopied(true);
       window.setTimeout(() => setAuditCopied(false), 2000);
+    }
+  };
+
+  const handleExportWorkspaceJson = () => {
+    setBackupError(null);
+    const snapshot = exportWorkspaceSnapshot({ recordTimestamp: true });
+    const filename = downloadWorkspaceBackupFile(snapshot);
+    setLastBackupAt(getLastBackupTimestamp());
+    setBackupNotice(
+      `Exported ${filename} (${formatPlural(snapshot.paperJournal.closedTrades.length, 'closed trade', 'closed trades')} · ${formatPlural(snapshot.paperJournal.openLots.length, 'open lot', 'open lots')}).`
+    );
+  };
+
+  const handleCopyWorkspaceJson = async () => {
+    setBackupError(null);
+    const snapshot = exportWorkspaceSnapshot({ recordTimestamp: false });
+    const text = JSON.stringify(snapshot, null, 2);
+    const ok = await copyTextWithFallback(text);
+    if (ok) {
+      exportWorkspaceSnapshot({ recordTimestamp: true });
+      setLastBackupAt(getLastBackupTimestamp());
+      setBackupCopied(true);
+      setBackupNotice('Workspace snapshot JSON copied to clipboard.');
+      window.setTimeout(() => setBackupCopied(false), 2000);
+    } else {
+      setBackupError('Clipboard permission denied. Use Export .json instead.');
+    }
+  };
+
+  const stageBackupTextForPreview = (rawText: string, sourceLabel: string) => {
+    setBackupError(null);
+    setBackupNotice(null);
+    const result = parseAndValidateBackup(rawText);
+    if (!result.ok) {
+      setPendingRestore(null);
+      setBackupError(result.error);
+      return;
+    }
+    setRestoreMode('merge');
+    setPendingRestore({
+      snapshot: result.snapshot,
+      summary: result.summary,
+      sourceLabel,
+    });
+  };
+
+  const handleBackupFileSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      stageBackupTextForPreview(text, file.name);
     } catch {
-      // Ignore clipboard permission errors cleanly
+      setBackupError('Unable to read the selected .json file.');
+    }
+  };
+
+  const handleConfirmRestore = () => {
+    if (!pendingRestore) return;
+    const outcome = applyWorkspaceBackup(pendingRestore.snapshot, restoreMode);
+    if (!outcome.ok) {
+      setBackupError(outcome.error);
+      return;
+    }
+    const { applied } = outcome;
+    setPendingRestore(null);
+    setPasteDraft('');
+    setPasteOpen(false);
+    setBackupError(null);
+    const verb = restoreMode === 'merge' ? 'Merged' : 'Replaced';
+    setBackupNotice(
+      `${verb} workspace cleanly · ${formatPlural(applied.paperJournal.closedTrades.length, 'closed trade', 'closed trades')} · ${formatPlural(applied.paperJournal.openLots.length, 'open lot', 'open lots')} · ${formatPlural(applied.tradeMemory.activeRules.length, 'Desk Rule', 'Desk Rules')}.`
+    );
+  };
+
+  const handlePwaInstallClick = async () => {
+    if (installPromptBusy || !isInstallable) return;
+    setInstallPromptBusy(true);
+    try {
+      await promptInstall();
+    } finally {
+      setInstallPromptBusy(false);
     }
   };
 
@@ -268,6 +413,275 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Sun className="h-3 w-3" strokeWidth={1.75} />
                 <span>Light</span>
               </button>
+            </div>
+          </div>
+
+          {/* Workspace Sync, Durability & Standalone PWA Install */}
+          <div className="py-3.5" data-testid="settings-workspace-sync">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                Workspace Sync &amp; Durability
+              </span>
+              <span
+                data-testid="settings-last-backup"
+                className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]"
+              >
+                Last backup: {formatRelativeBackupTime(lastBackupAt)}
+              </span>
+            </div>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+              Portable <span className="font-mono text-[var(--text-secondary)]">schema v1</span> backup for FIFO ledger, campaigns, Trade Memory, Desk Rules &amp; preferences.{' '}
+              <span className="text-[var(--text-secondary)]">API keys are excluded for security.</span>
+            </p>
+
+            {/* Export / Import Controls */}
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleExportWorkspaceJson}
+                data-testid="settings-backup-export"
+                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[10.5px] font-medium text-[var(--text-primary)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:border-[var(--border-strong)]"
+              >
+                <Download className="h-3 w-3" strokeWidth={1.75} />
+                <span>Export .json</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyWorkspaceJson()}
+                data-testid="settings-backup-copy"
+                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-1.5 font-mono text-[10.5px] font-medium text-[var(--text-primary)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:border-[var(--border-strong)]"
+              >
+                <MorphIconToggle
+                  active={backupCopied}
+                  sizeClassName="h-3 w-3"
+                  primary={<Copy className="h-3 w-3" strokeWidth={1.75} />}
+                  secondary={<Check className="h-3 w-3 text-[var(--accent-inflow)]" strokeWidth={2} />}
+                />
+                <span className={backupCopied ? 'text-[var(--accent-inflow)]' : ''}>
+                  {backupCopied ? 'Copied' : 'Copy JSON'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                data-testid="settings-backup-import-btn"
+                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-1.5 font-mono text-[10.5px] font-medium text-[var(--text-primary)] transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:border-[var(--accent-macro)]/50 hover:text-[var(--accent-macro)]"
+              >
+                <Upload className="h-3 w-3" strokeWidth={1.75} />
+                <span>Import .json</span>
+              </button>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => void handleBackupFileSelected(e)}
+                data-testid="settings-backup-file-input"
+                className="sr-only"
+                aria-label="Import workspace JSON backup file"
+              />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPasteOpen((prev) => !prev);
+                  setBackupError(null);
+                }}
+                aria-expanded={pasteOpen}
+                data-testid="settings-backup-paste-toggle"
+                className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-control)] border px-2.5 py-1.5 font-mono text-[10.5px] font-medium transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] ${
+                  pasteOpen
+                    ? 'border-[var(--accent-macro)]/50 bg-[var(--bg-subtle)] text-[var(--accent-macro)]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <ClipboardPaste className="h-3 w-3" strokeWidth={1.75} />
+                <span>Paste JSON</span>
+              </button>
+            </div>
+
+            {/* Collapsible Paste JSON Fallback */}
+            {pasteOpen && (
+              <div className="mt-2.5 rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-app)] p-2.5">
+                <textarea
+                  value={pasteDraft}
+                  onChange={(e) => setPasteDraft(e.target.value)}
+                  rows={4}
+                  placeholder='Paste exported Inferno V2 snapshot JSON ({"schemaVersion": 1, ...})'
+                  data-testid="settings-backup-paste-input"
+                  className="w-full resize-y rounded-[var(--radius-chip)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/60 focus:border-[var(--accent-macro)] focus:outline-none"
+                />
+                <div className="mt-2 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPasteOpen(false);
+                      setPasteDraft('');
+                      setBackupError(null);
+                    }}
+                    className="cursor-pointer rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[10px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pasteDraft.trim().length === 0}
+                    onClick={() => stageBackupTextForPreview(pasteDraft, 'Pasted JSON')}
+                    data-testid="settings-backup-validate"
+                    className="cursor-pointer rounded-[var(--radius-control)] border border-[var(--accent-macro)]/50 bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[10px] font-medium text-[var(--accent-macro)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+                  >
+                    Validate Backup
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Inline Validation Error */}
+            {backupError && (
+              <div
+                role="alert"
+                data-testid="settings-backup-error"
+                className="mt-2.5 flex items-start gap-2 rounded-[var(--radius-control)] border border-[var(--accent-outflow)]/45 bg-[var(--accent-outflow)]/10 px-2.5 py-2 text-[11px] text-[var(--accent-outflow)]"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                <span>{backupError}</span>
+              </div>
+            )}
+
+            {/* Inline Restore Confirmation Preview */}
+            {pendingRestore && (
+              <div
+                data-testid="settings-backup-preview"
+                className="mt-2.5 rounded-[var(--radius-control)] border border-[var(--accent-macro)]/45 bg-[var(--bg-app)] p-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[10.5px] font-semibold tabular-nums text-[var(--text-primary)]">
+                    Found {formatPlural(pendingRestore.summary.closedTradesCount, 'closed trade', 'closed trades')} ·{' '}
+                    {formatPlural(pendingRestore.summary.openLotsCount, 'open lot', 'open lots')} ·{' '}
+                    {formatPlural(pendingRestore.summary.rulesCount, 'Desk Rule', 'Desk Rules')}
+                  </span>
+                  <span className="font-mono text-[9.5px] text-[var(--text-muted)]">
+                    {pendingRestore.sourceLabel}
+                  </span>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+                  <div
+                    className="inline-flex gap-0.5 rounded-[var(--radius-panel)] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
+                    role="group"
+                    aria-label="Restore mode"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={restoreMode === 'merge'}
+                      onClick={() => setRestoreMode('merge')}
+                      data-testid="settings-backup-mode-merge"
+                      className={`cursor-pointer rounded-[var(--radius-control)] px-2 py-0.5 font-mono text-[10px] font-medium transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] ${
+                        restoreMode === 'merge'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Merge
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={restoreMode === 'replace'}
+                      onClick={() => setRestoreMode('replace')}
+                      data-testid="settings-backup-mode-replace"
+                      className={`cursor-pointer rounded-[var(--radius-control)] px-2 py-0.5 font-mono text-[10px] font-medium transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] ${
+                        restoreMode === 'replace'
+                          ? 'bg-[var(--bg-surface)] text-[var(--accent-outflow)] shadow-xs'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Replace
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPendingRestore(null)}
+                      data-testid="settings-backup-cancel"
+                      className="cursor-pointer rounded-[var(--radius-control)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[10px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmRestore}
+                      data-testid="settings-backup-confirm"
+                      className="cursor-pointer rounded-[var(--radius-control)] border border-[var(--accent-inflow)]/50 bg-[var(--accent-inflow)]/15 px-2.5 py-1 font-mono text-[10px] font-semibold text-[var(--accent-inflow)] transition-colors hover:bg-[var(--accent-inflow)]/25"
+                    >
+                      Confirm Restore
+                    </button>
+                  </div>
+                </div>
+                <p className="mt-1.5 text-[10.5px] text-[var(--text-muted)]">
+                  {restoreMode === 'merge'
+                    ? 'Merge deduplicates trades/lots by ID and unions up to 3 Desk Rules while keeping your local records.'
+                    : 'Replace overwrites local ledger, Trade Memory, and preferences (auto-rolls back on write error).'}
+                </p>
+              </div>
+            )}
+
+            {/* Inline Success Notice */}
+            {backupNotice && !backupError && (
+              <div
+                data-testid="settings-backup-success"
+                className="mt-2.5 flex items-start gap-2 rounded-[var(--radius-control)] border border-[var(--accent-inflow)]/40 bg-[var(--accent-inflow)]/10 px-2.5 py-1.5 text-[11px] text-[var(--accent-inflow)]"
+              >
+                <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                <span>{backupNotice}</span>
+              </div>
+            )}
+
+            {/* Standalone Home-Screen PWA Row */}
+            <div
+              data-testid="settings-pwa-install-row"
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)]/70 pt-2.5"
+            >
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                <Smartphone className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
+                <span>Standalone Home-Screen App</span>
+              </div>
+
+              {isInstalled ? (
+                <span
+                  data-testid="settings-pwa-standalone-badge"
+                  className="inline-flex items-center gap-1 rounded-[var(--radius-chip)] border border-[var(--accent-inflow)]/45 bg-[var(--accent-inflow)]/10 px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-inflow)]"
+                >
+                  <Check className="h-3 w-3" strokeWidth={2} />
+                  <span>Installed · Standalone Mode</span>
+                </span>
+              ) : isInstallable ? (
+                <button
+                  type="button"
+                  disabled={installPromptBusy}
+                  onClick={() => void handlePwaInstallClick()}
+                  data-testid="settings-pwa-install-btn"
+                  className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-control)] border border-[var(--accent-macro)]/50 bg-[var(--bg-app)] px-2.5 py-1 font-mono text-[10px] font-medium text-[var(--accent-macro)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                >
+                  <Download className="h-3 w-3" strokeWidth={1.75} />
+                  <span>Install App to Home Screen</span>
+                </button>
+              ) : isIOS ? (
+                <span
+                  data-testid="settings-pwa-ios-hint"
+                  className="font-mono text-[10px] text-[var(--text-muted)]"
+                >
+                  Safari: Share → Add to Home Screen
+                </span>
+              ) : (
+                <span
+                  data-testid="settings-pwa-ready-status"
+                  className="font-mono text-[10px] text-[var(--text-muted)]"
+                >
+                  PWA Ready · Browser Install Menu
+                </span>
+              )}
             </div>
           </div>
 
@@ -693,6 +1107,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className={`border px-1.5 py-0.5 ${auditBadgeClass(auditReport.suites.suiteF_attributionEmCatalysts.status)}`}
                     >
                       F:ATTR/EM {auditReport.suites.suiteF_attributionEmCatalysts.status}
+                    </span>
+                    <span
+                      data-testid="settings-audit-suite-g"
+                      className={`border px-1.5 py-0.5 ${auditBadgeClass(auditReport.suites.suiteG_durabilityAndPwa.status)}`}
+                    >
+                      G:PWA/SYNC {auditReport.suites.suiteG_durabilityAndPwa.status}
                     </span>
                     <span className="text-[var(--text-muted)]">{auditReport.durationMs}ms</span>
                   </div>

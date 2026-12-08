@@ -1137,6 +1137,53 @@ async function startServer() {
     res.status(404).json({ error: 'Unknown API route.' });
   });
 
+  // Serve PWA static assets with explicit MIME headers before Vite/SPA catch-all
+  const pwaStaticDir =
+    process.env.NODE_ENV === 'production'
+      ? path.resolve(__dirname, 'dist')
+      : path.resolve(__dirname, 'public');
+
+  app.get('/manifest.webmanifest', (_req, res) => {
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(pwaStaticDir, 'manifest.webmanifest'), (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).end();
+      }
+    });
+  });
+
+  app.get('/sw.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    res.sendFile(path.join(pwaStaticDir, 'sw.js'), (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).end();
+      }
+    });
+  });
+
+  app.use(
+    '/icons',
+    express.static(path.join(pwaStaticDir, 'icons'), {
+      fallthrough: false,
+      maxAge: process.env.NODE_ENV === 'production' ? '7d' : 0,
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.png')) {
+          res.setHeader('Content-Type', 'image/png');
+        }
+      },
+    })
+  );
+
+  // Never allow missing icon requests to fall through to SPA HTML
+  app.use('/icons', (_err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (!res.headersSent) {
+      res.status(404).end();
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
